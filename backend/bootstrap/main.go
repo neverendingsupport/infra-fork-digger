@@ -262,6 +262,7 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 		githubApiGroup := apiGroup.Group("/github")
 		githubApiGroup.POST("/link", controllers.LinkGithubInstallationToOrgApi)
 		githubApiGroup.POST("/resync", controllers.ResyncGithubInstallationApi)
+		githubApiGroup.POST("/reconcile-repository", diggerController.ReconcileGithubRepositoryApi)
 
 		vcsApiGroup := apiGroup.Group("/connections")
 		vcsApiGroup.GET("/:id", controllers.GetVCSConnection)

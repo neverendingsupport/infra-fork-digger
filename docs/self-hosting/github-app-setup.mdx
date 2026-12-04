@@ -53,6 +53,36 @@ This app is required regardless of where services run (Docker Compose, Kubernete
 - `INTERNAL_BASE_URL`: internal orchestrator URL used for service-to-service routing
 - Optional: `GITHUB_ORG` to scope setup to a specific organization
 
+## Restore one repository's callback binding
+
+If a GitHub plan reaches Digger but its status callback gets a 403, first check
+whether `GET /api/repos/` lists the repository under the expected Digger
+organisation. Use this repair only if the repository is absent from that list
+and already has an active GitHub App installation record. If the installation
+itself is missing or inactive, fix it through the usual GitHub App setup.
+
+Set `DIGGER_RECONCILE_GITHUB_REPOSITORY` on the backend to the canonical
+`owner/repository` name. From the internal API, send
+`POST /api/github/reconcile-repository` with your normal organisation and
+internal authentication headers. Supply the GitHub installation and repository
+IDs as numbers.
+
+```json
+{
+  "installation_id": 12345,
+  "repository_id": 67890,
+  "repository": "octocat/sandbox"
+}
+```
+
+Digger checks that GitHub still lists the named repository and ID for that
+installation. A successful response returns the Digger `repo_id`. Verify that
+`GET /api/repos/` now lists the repository, unset the environment variable, then
+run a fresh plan to check callback acceptance. The repair doesn't dispatch
+workflows, change GitHub access, or restore deleted projects. It doesn't replay
+the failed plan. Avoid installation-wide resync for this case because resync can
+soft-delete unrelated repositories and projects.
+
 ## Related docs
 
 - [Set up GitHub App](/onboarding/github-app-setup) for the full onboarding flow context
