@@ -75,23 +75,23 @@ type CommandProvenanceJob struct {
 }
 
 func (db *Database) GetCommandProvenance(orgID uint, repoFullName string, prNumber int, sourceCommentID int64) (*CommandProvenance, error) {
-	jobs, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil)
+	jobs, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil, 0)
 	return jobs, err
 }
 
 // GetCommandEvidence reads the requested projections from one snapshot.
-func (db *Database) GetCommandEvidence(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, includeRejection bool) (*CommandProvenance, *CommandRejection, error) {
+func (db *Database) GetCommandEvidence(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, rejectionVersion int) (*CommandProvenance, *CommandRejection, error) {
 	if repo == nil || orgID != repo.OrganisationID || repo.ID == 0 {
 		return nil, nil, errors.New("invalid command evidence scope")
 	}
 	var scope *Repo
-	if includeRejection {
+	if rejectionVersion == 1 || rejectionVersion == 2 {
 		scope = repo
 	}
-	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, scope)
+	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, scope, rejectionVersion)
 }
 
-func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo) (*CommandProvenance, *CommandRejection, error) {
+func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo, rejectionVersion int) (*CommandProvenance, *CommandRejection, error) {
 	if orgID == 0 || repoFullName == "" || prNumber <= 0 || sourceCommentID <= 0 {
 		return nil, nil, errors.New("command provenance requires organisation, repository, PR and source comment")
 	}
@@ -121,7 +121,7 @@ func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumbe
 			response.Batches = append(response.Batches, batch)
 		}
 		if scope != nil && len(response.Batches) == 0 {
-			receipt, err = (&Database{GormDB: tx}).getCommandRejection(orgID, scope, prNumber, sourceCommentID)
+			receipt, err = (&Database{GormDB: tx}).getCommandRejection(orgID, scope, prNumber, sourceCommentID, rejectionVersion)
 			return err
 		}
 		return nil

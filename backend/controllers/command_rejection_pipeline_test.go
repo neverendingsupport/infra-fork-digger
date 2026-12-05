@@ -123,41 +123,14 @@ func TestCommandRejectionSignedWebhookAndGET(t *testing.T) {
 	provider := webhookCredentialsProvider{DiggerGithubClientMockProvider: utils.DiggerGithubClientMockProvider{MockedHTTPClient: &http.Client{Transport: transport}}, webhookSecret: "fixture-secret"}
 	ci := &commandOriginCI{orgID: org.ID, event: &event, projects: 1}
 	send := func(controller DiggerController, kind, app string, event any) {
-		router := gin.New()
-		router.POST("/github/webhook", controller.GithubAppWebHook)
-		payload, err := json.Marshal(event)
-		require.NoError(t, err)
-		req := httptest.NewRequest("POST", "/github/webhook", strings.NewReader(string(payload)))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-GitHub-Event", kind)
-		req.Header.Set("X-GitHub-Hook-Installation-Target-ID", app)
-		req.Header.Set("X-Hub-Signature-256", signGithubPayload(provider.webhookSecret, string(payload)))
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		require.Equal(t, 202, w.Code)
+		sendRejectionWebhook(t, provider.webhookSecret, controller, kind, app, event)
 	}
 	deliver := func(app string) {
 		send(DiggerController{GithubClientProvider: provider, CiBackendProvider: ci}, "issue_comment", app, &event)
 	}
-	wait := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		require.Zero(t, background.Wait(ctx))
-	}
-	router := gin.New()
-	router.GET("/api/repos/:repo_id/jobs", middleware.InternalApiAuth(), middleware.HeadersApiAuth(), GetJobsForRepoApi)
+	wait := func() { waitRejectionWebhook(t) }
 	get := func(query string, status int) map[string]json.RawMessage {
-		req := httptest.NewRequest("GET", fmt.Sprintf("/api/repos/%d/jobs?%s", repo.ID, query), nil)
-		req.Header.Set("Authorization", "Bearer internal-test")
-		req.Header.Set("DIGGER_ORG_ID", org.ExternalId)
-		req.Header.Set("DIGGER_ORG_SOURCE", org.ExternalSource)
-		req.Header.Set("DIGGER_USER_ID", "reader")
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, req)
-		require.Equal(t, status, w.Code, w.Body.String())
-		var result map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
-		return result
+		return getRejectionEvidence(t, &repo, &org, query, status)
 	}
 	query := fmt.Sprintf("source_comment_id=%d&pr_number=2", event.Comment.GetID())
 	projection := query + "&command_rejection_version=1"
@@ -187,7 +160,7 @@ func TestCommandRejectionSignedWebhookAndGET(t *testing.T) {
 	legacy := get(query, 200)
 	require.NotContains(t, legacy, "command_rejection")
 	require.JSONEq(t, `{"version":1,"complete":true,"batches":[]}`, string(legacy["command_provenance"]))
-	for _, q := range []string{"command_rejection_version=1", query + "&command_rejection_version=2", projection + "&command_rejection_version=1"} {
+	for _, q := range []string{"command_rejection_version=1", query + "&command_rejection_version=3", projection + "&command_rejection_version=1"} {
 		get(q, 400)
 	}
 
@@ -314,4 +287,42 @@ func TestCommandRejectionSignedWebhookAndGET(t *testing.T) {
 	require.NoError(t, db.GormDB.Model(&repo).Update("organisation_id", other.ID).Error)
 	org = other
 	require.JSONEq(t, "null", string(get(projection, 200)["command_rejection"]))
+}
+
+func sendRejectionWebhook(t *testing.T, secret string, controller DiggerController, kind, app string, event any) {
+	router := gin.New()
+	router.POST("/github/webhook", controller.GithubAppWebHook)
+	payload, err := json.Marshal(event)
+	require.NoError(t, err)
+	req := httptest.NewRequest("POST", "/github/webhook", strings.NewReader(string(payload)))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", kind)
+	req.Header.Set("X-GitHub-Hook-Installation-Target-ID", app)
+	req.Header.Set("X-Hub-Signature-256", signGithubPayload(secret, string(payload)))
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, 202, w.Code)
+}
+
+func waitRejectionWebhook(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.Zero(t, background.Wait(ctx))
+}
+
+func getRejectionEvidence(t *testing.T, repo *models.Repo, org *models.Organisation, query string, status int) map[string]json.RawMessage {
+	router := gin.New()
+	router.GET("/api/repos/:repo_id/jobs", middleware.InternalApiAuth(), middleware.HeadersApiAuth(), GetJobsForRepoApi)
+
+	req := httptest.NewRequest("GET", fmt.Sprintf("/api/repos/%d/jobs?%s", repo.ID, query), nil)
+	req.Header.Set("Authorization", "Bearer internal-test")
+	req.Header.Set("DIGGER_ORG_ID", org.ExternalId)
+	req.Header.Set("DIGGER_ORG_SOURCE", org.ExternalSource)
+	req.Header.Set("DIGGER_USER_ID", "reader")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, status, w.Code, w.Body.String())
+	var result map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
+	return result
 }

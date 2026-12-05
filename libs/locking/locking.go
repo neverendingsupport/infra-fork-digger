@@ -25,6 +25,19 @@ import (
 // ErrLockedByAnotherPR marks a project another open PR holds.
 var ErrLockedByAnotherPR = errors.New("locked by another PR")
 
+// ProjectLockConflict identifies the holder observed by the project lock check.
+type ProjectLockConflict struct {
+	Project   string
+	Namespace string
+	Holder    int
+}
+
+func (c ProjectLockConflict) Error() string {
+	return fmt.Sprintf("Project %s#%s %s #%d(failed to acquire lock %s). The locking plan must be applied or discarded before future plans can execute", c.Namespace, c.Project, ErrLockedByAnotherPR, c.Holder, c.Project)
+}
+
+func (c ProjectLockConflict) Unwrap() error { return ErrLockedByAnotherPR }
+
 type PullRequestLock struct {
 	InternalLock     Lock
 	CIService        ci.PullRequestService
@@ -118,8 +131,7 @@ func (projectLock *PullRequestLock) currentHolder() (*int, error) {
 		}
 		return nil, nil
 	}
-	err = fmt.Errorf("Project %s %w #%d(failed to acquire lock %s). The locking plan must be applied or discarded before future plans can execute",
-		projectLock.projectId(), ErrLockedByAnotherPR, *transactionId, projectLock.ProjectName)
+	err = ProjectLockConflict{projectLock.ProjectName, projectLock.ProjectNamespace, *transactionId}
 	reportLockingFailed(projectLock.Reporter, err.Error())
 	return nil, err
 }

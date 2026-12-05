@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -467,7 +468,7 @@ func handleIssueCommentEvent(gh utils.GithubClientProvider, payload *github.Issu
 		if err != nil {
 			return err
 		}
-		admitted, err := models.DB.AdmitApply(*source)
+		admitted, err := models.DB.AdmitCommentCommand(*source)
 		if err != nil {
 			slog.Error("digger.apply.admission_failed", "commentId", userCommentId, "error", err)
 			return err
@@ -479,7 +480,16 @@ func handleIssueCommentEvent(gh utils.GithubClientProvider, payload *github.Issu
 	}
 
 	// perform unlocking in backend
-	if err := locking2.PerformPRLockingAction(config, orgId, ghService, repoFullName, issueNumber, impactedProjectsForComment, *diggerCommand); err != nil {
+	if *diggerCommand == scheduler.DiggerCommandPlan {
+		err = performCommentPlanLocks(payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
+		if errors.Is(err, errCommentPlanFenced) {
+			slog.Info("digger.plan.redelivery_fenced", "commentId", userCommentId, "issueNumber", issueNumber)
+			return nil
+		}
+	} else {
+		err = locking2.PerformPRLockingAction(config, orgId, ghService, repoFullName, issueNumber, impactedProjectsForComment, *diggerCommand)
+	}
+	if err != nil {
 		slog.Error("Failed to perform lock action",
 			"issueNumber", issueNumber,
 			"command", *diggerCommand,

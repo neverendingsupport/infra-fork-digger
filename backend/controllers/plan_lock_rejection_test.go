@@ -1,0 +1,235 @@
+package controllers
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/diggerhq/digger/backend/models"
+	"github.com/diggerhq/digger/backend/utils"
+	"github.com/google/go-github/v61/github"
+	"github.com/stretchr/testify/require"
+)
+
+func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
+
+	db := CommandPostgresDB(t)
+	previous := models.DB
+	models.DB = db
+	t.Cleanup(func() { models.DB = previous })
+	t.Setenv("DIGGER_CONFIG_REPO_CACHE_ENABLED", "0")
+	t.Setenv("DIGGER_DUPLICATE_COMMAND_WINDOW", "0")
+	t.Setenv("DIGGER_INTERNAL_SECRET", "internal-test")
+	var event github.IssueCommentEvent
+	require.NoError(t, json.Unmarshal([]byte(issueCommentPayload), &event))
+	config := "pr_locks: true\nprojects:\n- name: a\n  dir: dev\n  workflow: default\n- name: b\n  dir: dev\n  workflow: default\n"
+	clone, head := commandPipelineCheckout(t, config)
+	event.Repo.CloneURL = github.String(clone)
+	stamp := github.Timestamp{Time: time.Now().UTC().Add(time.Second).Truncate(time.Second)}
+	event.Comment.CreatedAt = &stamp
+	event.Comment.UpdatedAt = &stamp
+	event.Comment.Body = github.String("digger plan\n")
+	org := models.Organisation{Name: "plans", ExternalId: "plans", ExternalSource: "fixture"}
+	require.NoError(t, db.GormDB.Create(&org).Error)
+	repo := models.Repo{Name: "plans", RepoFullName: event.Repo.GetFullName(), OrganisationID: org.ID, GithubAppId: 1, GithubAppInstallationId: event.Installation.GetID()}
+	require.NoError(t, db.GormDB.Create(&repo).Error)
+	_, err := db.CreateGithubInstallationLink(&org, repo.GithubAppInstallationId)
+	require.NoError(t, err)
+	_, err = db.CreateGithubAppInstallation(repo.GithubAppInstallationId, 1, "owner", 1, repo.RepoFullName)
+	require.NoError(t, err)
+	var checks, lockReplies, closedOwnerReads, foreignOwnerReads atomic.Int64
+	ownerState := "open"
+	var mismatchHeadAfterConflict atomic.Bool
+	var moveHeadOnVerification, wrongOwnerRepo, failOwnerRead bool
+	transport := commandOriginTransport(func(r *http.Request) (*http.Response, error) {
+
+		path := r.URL.Path
+		body := "{}"
+		status := 200
+		pr := func(number int, state string) string {
+			return fmt.Sprintf(`{"number":%d,"merged":false,"state":%q,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base","repo":{"id":%d,"full_name":%q}}}`, number, state, head, event.Repo.GetID(), repo.RepoFullName)
+		}
+		switch {
+		case strings.HasSuffix(path, "/pulls/2"):
+			body = pr(2, "open")
+			if mismatchHeadAfterConflict.Load() {
+				body = strings.Replace(body, head, strings.Repeat("e", 40), 1)
+			}
+		case strings.HasSuffix(path, "/pulls/3"):
+			closedOwnerReads.Add(1)
+			body = pr(3, "closed")
+		case strings.HasSuffix(path, "/pulls/4"):
+			foreignOwnerReads.Add(1)
+			body = pr(4, ownerState)
+			if wrongOwnerRepo {
+				body = strings.Replace(body, repo.RepoFullName, "other/repo", 1)
+			}
+			if moveHeadOnVerification {
+				mismatchHeadAfterConflict.Store(true)
+			}
+			if failOwnerRead {
+				status = 503
+			}
+		case strings.HasSuffix(path, "/pulls/2/files"):
+			body = `[{"filename":"dev/main.tf"}]`
+		case strings.HasSuffix(path, "/pulls/2/merge"):
+			status = 404
+		case strings.HasSuffix(path, "/contents/digger.yml"):
+			body = fmt.Sprintf(`{"type":"file","encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(config)))
+		case strings.HasSuffix(path, "/teams"), strings.HasSuffix(path, "/reviews"):
+			body = "[]"
+		case strings.HasSuffix(path, "/issues/2"):
+			body = `{"number":2,"pull_request":{"url":"https://fixture.invalid/pulls/2"}}`
+		case strings.HasSuffix(path, "/comments"):
+			if r.Body != nil {
+				data, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(data), "locked by another PR") {
+					lockReplies.Add(1)
+					status = 503
+				}
+			}
+			body = `{"id":9000,"html_url":"https://github.com/example/repo/issues/2#issuecomment-9000"}`
+		case strings.Contains(path, "/issues/comments/"):
+			data, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(data), "locked by another PR") {
+				lockReplies.Add(1)
+				status = 503
+			}
+			body = `{"id":9000}`
+		case strings.HasSuffix(path, "/check-runs"):
+			body = fmt.Sprintf(`{"id":%d}`, 1000+checks.Add(1))
+		case strings.Contains(path, "/check-runs/"):
+			body = `{"id":1001,"name":"b/plan","output":{}}`
+		case strings.HasSuffix(path, "/reactions"), strings.Contains(path, "/compare/"):
+		default:
+			return nil, fmt.Errorf("unexpected GitHub request %s %s", r.Method, path)
+		}
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	provider := webhookCredentialsProvider{DiggerGithubClientMockProvider: utils.DiggerGithubClientMockProvider{MockedHTTPClient: &http.Client{Transport: transport}}, webhookSecret: "fixture-secret"}
+	ci := &commandOriginCI{orgID: org.ID, event: &event, projects: 1}
+	send := func(kind, app string, payload any) {
+		controller := DiggerController{GithubClientProvider: provider, CiBackendProvider: ci}
+		sendRejectionWebhook(t, provider.webhookSecret, controller, kind, app, payload)
+	}
+	deliver := func() { send("issue_comment", "1", &event); waitRejectionWebhook(t) }
+	query := func(id int64, version int) map[string]json.RawMessage {
+		q := fmt.Sprintf("source_comment_id=%d&pr_number=2", id)
+		if version > 0 {
+			q += fmt.Sprintf("&command_rejection_version=%d", version)
+		}
+		return getRejectionEvidence(t, &repo, &org, q, 200)
+	}
+	_, err = db.CreateDiggerLock(repo.RepoFullName+"#a", 3, org.ID)
+	require.NoError(t, err)
+	_, err = db.CreateDiggerLock(repo.RepoFullName+"#b", 4, org.ID)
+	require.NoError(t, err)
+	orig := event.Comment.GetID()
+	auto := github.PullRequestEvent{Action: github.String("synchronize"), Repo: event.Repo, Sender: event.Sender, Installation: event.Installation,
+		Number: github.Int(2), PullRequest: &github.PullRequest{ID: github.Int64(900), Number: github.Int(2), Head: &github.PullRequestBranch{SHA: github.String(head), Ref: github.String("feature")}, Base: &github.PullRequestBranch{Ref: github.String("main")}, User: event.Sender}}
+	send("pull_request", "1", &auto)
+	waitRejectionWebhook(t)
+	require.Positive(t, lockReplies.Load(), "automatic PR event reached the same rejection")
+	require.JSONEq(t, "null", string(query(orig, 2)["command_rejection"]))
+
+	send("issue_comment", "1", &event)
+	send("issue_comment", "1", &event)
+	waitRejectionWebhook(t)
+	expected := fmt.Sprintf(`{"version":2,"kind":"rejected_before_dispatch","reason":"project_locked","dispatch_fenced":true,"command":"plan","repository_id":%d,"repo_full_name":%q,"pr_number":2,"source_comment_id":%d,"body_sha256":"%x","commit_sha":%q,"app_id":1,"installation_id":%d,"project":"b","lock_holder_pr":4,"proposed_job_count":2,"source_created_at":%q}`, event.Repo.GetID(), repo.RepoFullName, orig, sha256.Sum256([]byte(event.Comment.GetBody())), head, event.Installation.GetID(), stamp.Time.Format(time.RFC3339))
+	evidence := query(orig, 2)
+	require.JSONEq(t, expected, string(evidence["command_rejection"]))
+	require.JSONEq(t, `{"version":1,"complete":true,"batches":[]}`, string(evidence["command_provenance"]))
+	require.JSONEq(t, "null", string(query(orig, 1)["command_rejection"]))
+	require.NotContains(t, query(orig, 0), "command_rejection")
+	require.Positive(t, closedOwnerReads.Load())
+	require.Positive(t, foreignOwnerReads.Load())
+	held, err := db.GetDiggerLock(repo.RepoFullName + "#a")
+	require.NoError(t, err)
+	require.Equal(t, 3, held.LockId, "earlier stale-owner release must roll back")
+	require.Zero(t, checks.Load())
+	require.Zero(t, ci.attempts)
+	var jobs int64
+	require.NoError(t, db.GormDB.Model(&models.DiggerJob{}).Count(&jobs).Error)
+	require.Zero(t, jobs)
+
+	// A scoped plan names the project and has only one proposed job.
+	event.Comment.ID = github.Int64(orig + 1)
+	event.Comment.Body = github.String("digger plan -p b")
+	deliver()
+	var scoped models.CommandRejection
+	require.NoError(t, json.Unmarshal(query(orig+1, 2)["command_rejection"], &scoped))
+	require.Equal(t, "b", scoped.Project)
+	require.Equal(t, 1, scoped.ProposedJobCount)
+
+	for i, modify := range []func() string{
+		func() string { event.Action = github.String("edited"); return "1" },
+		func() string { event.Comment.UpdatedAt = &github.Timestamp{Time: stamp.Add(time.Minute)}; return "1" },
+		func() string {
+			event.Comment.CreatedAt = &github.Timestamp{Time: stamp.Add(-time.Hour)}
+			event.Comment.UpdatedAt = event.Comment.CreatedAt
+			return "1"
+		},
+		func() string { event.Comment.CreatedAt = nil; return "1" },
+		func() string { ownerState = ""; return "1" },
+		func() string { moveHeadOnVerification = true; return "1" },
+		func() string { wrongOwnerRepo = true; return "1" },
+		func() string { failOwnerRead = true; return "1" },
+		func() string { event.Sender.Type = github.String("Bot"); return "1" },
+		func() string { return "99" },
+	} {
+		event.Action = github.String("created")
+		event.Comment.CreatedAt = &stamp
+		event.Comment.UpdatedAt = &stamp
+		ownerState = "open"
+		event.Sender.Type = github.String("User")
+		wrongOwnerRepo, moveHeadOnVerification, failOwnerRead = false, false, false
+		mismatchHeadAfterConflict.Store(false)
+		event.Comment.ID = github.Int64(orig + 10 + int64(i))
+		app := modify()
+		send("issue_comment", app, &event)
+		waitRejectionWebhook(t)
+		require.JSONEq(t, "null", string(query(event.Comment.GetID(), 2)["command_rejection"]))
+	}
+	// A duplicated database lock row leaves the actual holder ambiguous.
+	duplicate, err := db.CreateDiggerLock(repo.RepoFullName+"#b", 4, org.ID)
+	require.NoError(t, err)
+	event.Comment.ID = github.Int64(orig + 50)
+	deliver()
+	require.JSONEq(t, "null", string(query(orig+50, 2)["command_rejection"]))
+	require.NoError(t, db.GormDB.Delete(duplicate).Error)
+
+	// Removing the block and restarting the handler cannot dispatch either rejected source.
+	require.NoError(t, db.DeleteAllLocksAcquiredByPR(4, repo.RepoFullName, org.ID))
+	event.Comment.ID = github.Int64(orig)
+	event.Comment.Body = github.String("digger plan\n")
+	deliver()
+	event.Comment.ID = github.Int64(orig + 1)
+	event.Comment.Body = github.String("digger plan -p b")
+	deliver()
+	require.Zero(t, ci.attempts)
+	require.Zero(t, checks.Load())
+	require.JSONEq(t, expected, string(query(orig, 2)["command_rejection"]))
+	// A new command dispatches. Later rejection cannot erase even an ambiguous dispatch.
+	ci.dispatchError = fmt.Errorf("lost workflow response")
+	event.Comment.ID = github.Int64(orig + 100)
+	deliver()
+	require.Equal(t, 1, ci.attempts)
+	require.NoError(t, db.DeleteAllLocksAcquiredByPR(2, repo.RepoFullName, org.ID))
+	_, err = db.CreateDiggerLock(repo.RepoFullName+"#b", 4, org.ID)
+	require.NoError(t, err)
+	deliver()
+	prior := query(event.Comment.GetID(), 2)
+	require.JSONEq(t, "null", string(prior["command_rejection"]))
+	var manifest models.CommandProvenance
+	require.NoError(t, json.Unmarshal(prior["command_provenance"], &manifest))
+	require.Len(t, manifest.Batches, 1)
+	require.Len(t, manifest.Batches[0].Jobs, 1)
+}

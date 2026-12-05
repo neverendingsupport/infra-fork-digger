@@ -1,6 +1,7 @@
 package models
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,12 @@ import (
 // Compete with the exact origin INSERT used by .nes.13, on independent
 // PostgreSQL sessions. No Go mutex or ordering assumption can settle this race.
 func TestCommandRejectionPostgresCompetesWithOldProducer(t *testing.T) {
+	for _, version := range []int{1, 2} {
+		t.Run(fmt.Sprintf("version_%d", version), func(t *testing.T) { testCommandOriginDecisionRace(t, version) })
+	}
+}
+
+func testCommandOriginDecisionRace(t *testing.T, version int) {
 	db := commandOriginPostgresDB(t, true)
 	batch := newCommandOriginBatch(t, db, uuid.New())
 	source := commandSource()
@@ -22,6 +29,8 @@ func TestCommandRejectionPostgresCompetesWithOldProducer(t *testing.T) {
 	require.NoError(t, err)
 	origin := CommandProvenanceOrigin{RepositoryID: source.RepositoryID, RepoFullName: repo.RepoFullName, PrNumber: batch.PrNumber,
 		BodySHA256: source.BodySHA256, CommitSHA: strings.Repeat("a", 40), Command: "apply"}
+	_, err = db.CreateDiggerLock(batch.RepoFullName+"#dev", batch.PrNumber+1, org)
+	require.NoError(t, err)
 	first, firstPID := commandOriginPostgresActor(t, db)
 	second, secondPID := commandOriginPostgresActor(t, db)
 	for _, rejectFirst := range []bool{false, true} {
@@ -30,7 +39,11 @@ func TestCommandRejectionPostgresCompetesWithOldProducer(t *testing.T) {
 			source.CommentID++
 			origin.SourceCommentID = source.CommentID
 			reject := func(actor *Database) (bool, error) {
-				return actor.RejectUnmergeableApply(org, origin, 23, batch.GithubInstallationId, time.Now().UTC())
+				now := time.Now().UTC()
+				if version == 2 {
+					return actor.RejectLockedPlan(org, CommandRejection{CommandProvenanceOrigin: origin, AppID: 23, InstallationID: batch.GithubInstallationId, Project: "dev", LockHolderPR: batch.PrNumber + 1, ProposedJobCount: 2, SourceCreatedAt: &now})
+				}
+				return actor.RejectUnmergeableApply(org, origin, 23, batch.GithubInstallationId, now)
 			}
 			admit := func(actor *Database) error {
 				return actor.CreateBatchCommandOrigin(batch.ID, source, []string{"dev"})
@@ -60,11 +73,11 @@ func TestCommandRejectionPostgresCompetesWithOldProducer(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 			}
-			_, receipt, err := db.GetCommandEvidence(org, &repo, batch.PrNumber, source.CommentID, true)
+			_, receipt, err := db.GetCommandEvidence(org, &repo, batch.PrNumber, source.CommentID, version)
 			require.NoError(t, err)
 			shouldReject := rejectFirst != crash
 			require.Equal(t, shouldReject, receipt != nil)
-			allowed, err := db.AdmitApply(source)
+			allowed, err := db.AdmitCommentCommand(source)
 			require.NoError(t, err)
 			require.Equal(t, !shouldReject, allowed)
 			if shouldReject {
@@ -83,7 +96,7 @@ func TestCommandRejectionPostgresCompetesWithOldProducer(t *testing.T) {
 
 func TestCommandRejectionPostgresDecisionsArePermanent(t *testing.T) {
 	db := commandOriginPostgresDB(t, true)
-	admitted, err := db.AdmitApply(commandSource())
+	admitted, err := db.AdmitCommentCommand(commandSource())
 	require.NoError(t, err)
 	require.True(t, admitted)
 	for _, statement := range []string{
@@ -91,6 +104,7 @@ func TestCommandRejectionPostgresDecisionsArePermanent(t *testing.T) {
 		"DELETE FROM command_decisions",
 		"TRUNCATE command_decisions",
 		"UPDATE command_rejection_epoch SET installed_at = '2000-01-01T00:00:00Z'",
+		"UPDATE command_rejection_epoch SET plan_installed_at = '2000-01-01T00:00:00Z'",
 		"DELETE FROM command_rejection_epoch",
 		"TRUNCATE command_rejection_epoch",
 	} {
