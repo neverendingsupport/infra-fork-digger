@@ -18,3 +18,7 @@ ALTER TABLE public.command_decisions
         project IS NOT NULL AND project <> '' AND lock_holder_pr IS NOT NULL AND
         lock_holder_pr > 0 AND lock_holder_pr <> pr_number AND proposed_job_count IS NOT NULL AND
         proposed_job_count > 0 AND source_created_at IS NOT NULL));
+
+-- The API takes Digger's repo_id. The primary key uses GitHub's repository_id.
+CREATE INDEX idx_plan_lock_rejection_read
+    ON public.command_decisions(repo_id, pr_number, source_comment_id) WHERE version = 2;

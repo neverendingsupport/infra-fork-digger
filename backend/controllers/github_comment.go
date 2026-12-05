@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,7 @@ import (
 	"github.com/samber/lo"
 )
 
-func handleIssueCommentEvent(gh utils.GithubClientProvider, payload *github.IssueCommentEvent, ciBackendProvider ci_backends.CiBackendProvider, appId int64, postCommentHooks []IssueCommentHook) error {
+func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider, payload *github.IssueCommentEvent, ciBackendProvider ci_backends.CiBackendProvider, appId int64, postCommentHooks []IssueCommentHook) error {
 	defer func() {
 		if r := recover(); r != nil {
 			stack := string(debug.Stack())
@@ -481,7 +482,7 @@ func handleIssueCommentEvent(gh utils.GithubClientProvider, payload *github.Issu
 
 	// perform unlocking in backend
 	if *diggerCommand == scheduler.DiggerCommandPlan {
-		err = performCommentPlanLocks(payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
+		err = performCommentPlanLocks(ctx, payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
 		if errors.Is(err, errCommentPlanFenced) {
 			slog.Info("digger.plan.redelivery_fenced", "commentId", userCommentId, "issueNumber", issueNumber)
 			return nil

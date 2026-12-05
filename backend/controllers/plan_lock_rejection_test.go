@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,10 @@ import (
 
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/backend/utils"
+	ghci "github.com/diggerhq/digger/libs/ci/github"
+	"github.com/diggerhq/digger/libs/digger_config"
+	"github.com/diggerhq/digger/libs/locking"
+	"github.com/diggerhq/digger/libs/scheduler"
 	"github.com/google/go-github/v61/github"
 	"github.com/stretchr/testify/require"
 )
@@ -30,6 +35,12 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	t.Setenv("DIGGER_INTERNAL_SECRET", "internal-test")
 	var event github.IssueCommentEvent
 	require.NoError(t, json.Unmarshal([]byte(issueCommentPayload), &event))
+	event.Repo.ID = github.Int64(6789)
+	event.Repo.Name = github.String("infra")
+	event.Repo.Owner.Login = github.String("example")
+	event.Repo.FullName = github.String("example/infra")
+	event.Comment.ID = github.Int64(123456)
+	event.Installation.ID = github.Int64(789)
 	config := "pr_locks: true\nprojects:\n- name: a\n  dir: dev\n  workflow: default\n- name: b\n  dir: dev\n  workflow: default\n"
 	clone, head := commandPipelineCheckout(t, config)
 	event.Repo.CloneURL = github.String(clone)
@@ -45,10 +56,11 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	require.NoError(t, err)
 	_, err = db.CreateGithubAppInstallation(repo.GithubAppInstallationId, 1, "owner", 1, repo.RepoFullName)
 	require.NoError(t, err)
-	var checks, lockReplies, closedOwnerReads, foreignOwnerReads atomic.Int64
+	var checks, lockReplies, unknownLockReplies, closedOwnerReads, foreignOwnerReads atomic.Int64
 	ownerState := "open"
 	var mismatchHeadAfterConflict atomic.Bool
-	var moveHeadOnVerification, wrongOwnerRepo, failOwnerRead bool
+	var moveHeadOnVerification, wrongOwnerRepo, failOwnerRead, failRequesterVerification bool
+	var verificationDeadline, holderDeadline atomic.Bool
 	transport := commandOriginTransport(func(r *http.Request) (*http.Response, error) {
 
 		path := r.URL.Path
@@ -60,6 +72,11 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 		switch {
 		case strings.HasSuffix(path, "/pulls/2"):
 			body = pr(2, "open")
+			if failRequesterVerification && mismatchHeadAfterConflict.Load() {
+				_, bounded := r.Context().Deadline()
+				verificationDeadline.Store(bounded)
+				status = 503
+			}
 			if mismatchHeadAfterConflict.Load() {
 				body = strings.Replace(body, head, strings.Repeat("e", 40), 1)
 			}
@@ -68,11 +85,13 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 			body = pr(3, "closed")
 		case strings.HasSuffix(path, "/pulls/4"):
 			foreignOwnerReads.Add(1)
+			_, bounded := r.Context().Deadline()
+			holderDeadline.Store(bounded)
 			body = pr(4, ownerState)
 			if wrongOwnerRepo {
 				body = strings.Replace(body, repo.RepoFullName, "other/repo", 1)
 			}
-			if moveHeadOnVerification {
+			if moveHeadOnVerification || failRequesterVerification {
 				mismatchHeadAfterConflict.Store(true)
 			}
 			if failOwnerRead {
@@ -91,6 +110,9 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 		case strings.HasSuffix(path, "/comments"):
 			if r.Body != nil {
 				data, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(data), "Couldn't check project locks") {
+					unknownLockReplies.Add(1)
+				}
 				if strings.Contains(string(data), "locked by another PR") {
 					lockReplies.Add(1)
 					status = 503
@@ -99,6 +121,9 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 			body = `{"id":9000,"html_url":"https://github.com/example/repo/issues/2#issuecomment-9000"}`
 		case strings.Contains(path, "/issues/comments/"):
 			data, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(data), "Couldn't check project locks") {
+				unknownLockReplies.Add(1)
+			}
 			if strings.Contains(string(data), "locked by another PR") {
 				lockReplies.Add(1)
 				status = 503
@@ -198,6 +223,37 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 		waitRejectionWebhook(t)
 		require.JSONEq(t, "null", string(query(event.Comment.GetID(), 2)["command_rejection"]))
 	}
+	// A verified holder still gets its normal reply if the subsequent lookup
+	// of the requesting PR fails. The receipt and all project writes roll back.
+	event.Comment.ID = github.Int64(orig + 45)
+	failRequesterVerification = true
+	repliesBefore, ownerReadsBefore := lockReplies.Load(), foreignOwnerReads.Load()
+	deliver()
+	require.Greater(t, lockReplies.Load(), repliesBefore, "preserve the normal lock conflict reply")
+	require.Equal(t, ownerReadsBefore+1, foreignOwnerReads.Load(), "reuse the lock check's holder snapshot")
+	require.True(t, holderDeadline.Load())
+	require.True(t, verificationDeadline.Load())
+	require.JSONEq(t, "null", string(query(orig+45, 2)["command_rejection"]))
+	require.Zero(t, ci.attempts)
+	require.Zero(t, checks.Load())
+	failRequesterVerification = false
+	mismatchHeadAfterConflict.Store(false)
+
+	// An error inserting an otherwise eligible receipt must abort the transaction.
+	event.Comment.ID = github.Int64(orig + 46)
+	require.NoError(t, db.GormDB.Exec(fmt.Sprintf("ALTER TABLE command_decisions ADD CHECK (source_comment_id <> %d)", event.Comment.GetID())).Error)
+	unknownBefore := unknownLockReplies.Load()
+	repliesBefore = lockReplies.Load()
+	deliver()
+	require.Greater(t, unknownLockReplies.Load(), unknownBefore)
+	require.Equal(t, repliesBefore, lockReplies.Load())
+	require.JSONEq(t, "null", string(query(orig+46, 2)["command_rejection"]))
+	require.Zero(t, ci.attempts)
+	require.Zero(t, checks.Load())
+	held, err = db.GetDiggerLock(repo.RepoFullName + "#b")
+	require.NoError(t, err)
+	require.Equal(t, 4, held.LockId)
+
 	// A duplicated database lock row leaves the actual holder ambiguous.
 	duplicate, err := db.CreateDiggerLock(repo.RepoFullName+"#b", 4, org.ID)
 	require.NoError(t, err)
@@ -205,6 +261,38 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	deliver()
 	require.JSONEq(t, "null", string(query(orig+50, 2)["command_rejection"]))
 	require.NoError(t, db.GormDB.Delete(duplicate).Error)
+
+	// Cancel the caller while checking the holder or verifying the requesting PR.
+	// Neither case may keep the earlier stale-lock cleanup or a rejection row.
+	projects := []digger_config.Project{{Name: "a"}, {Name: "b"}}
+	proposed := []scheduler.Job{{ProjectName: "a"}, {ProjectName: "b"}}
+	for i, number := range []int{4, 2} {
+		event.Comment.ID = github.Int64(orig + 60 + int64(i))
+		event.Comment.Body = github.String("digger plan")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancelledRequest := false
+		client := &http.Client{Transport: commandOriginTransport(func(r *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(r.URL.Path, fmt.Sprintf("/pulls/%d", number)) {
+				cancel()
+				cancelledRequest = r.Context().Err() == context.Canceled
+				return nil, context.Canceled
+			}
+			return transport.RoundTrip(r)
+		})}
+		gh := &ghci.GithubService{Client: github.NewClient(client), Owner: "example", RepoName: "infra"}
+		err := performCommentPlanLocks(ctx, &event, org.ID, 1, gh, head, true, projects, proposed)
+		cancel()
+		require.True(t, cancelledRequest)
+		if number == 4 {
+			require.ErrorIs(t, err, context.Canceled)
+		} else {
+			require.ErrorIs(t, err, locking.ErrLockedByAnotherPR)
+		}
+		require.JSONEq(t, "null", string(query(event.Comment.GetID(), 2)["command_rejection"]))
+		held, err := db.GetDiggerLock(repo.RepoFullName + "#a")
+		require.NoError(t, err)
+		require.Equal(t, 3, held.LockId)
+	}
 
 	// Removing the block and restarting the handler cannot dispatch either rejected source.
 	require.NoError(t, db.DeleteAllLocksAcquiredByPR(4, repo.RepoFullName, org.ID))

@@ -123,7 +123,7 @@ func (d DiggerController) GithubAppWebHook(c *gin.Context) {
 		)
 
 		background.Go(c.Request.Context(), func(ctx context.Context) {
-			handleIssueCommentEvent(gh, event, d.CiBackendProvider, appId64, d.GithubWebhookPostIssueCommentHooks)
+			handleIssueCommentEvent(ctx, gh, event, d.CiBackendProvider, appId64, d.GithubWebhookPostIssueCommentHooks)
 		})
 
 	case *github.PullRequestEvent:
