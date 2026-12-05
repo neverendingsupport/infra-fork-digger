@@ -16,7 +16,7 @@ import (
 
 // How long a PR waits for another PR in the repository to finish with its
 // locks, and how long Postgres lets a holder sit idle mid-way.
-const repositoryLockTimeout = time.Minute
+const RepositoryLockTimeout = time.Minute
 
 // PerformPRLockingAction runs command's lock action on the PR's projects when
 // config enables PR locks. Taking locks is all or nothing (see
@@ -27,22 +27,27 @@ func PerformPRLockingAction(config *digger_config.DiggerConfig, orgId uint, ciSe
 	if !config.PrLocks {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), repositoryLockTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), RepositoryLockTimeout)
 	defer cancel()
-	return models.DB.WithRepositoryPRLocks(ctx, repoFullName, repositoryLockTimeout, func(tx *models.Database) error {
-		locks := make([]locking.PullRequestLock, 0, len(projects))
-		for _, project := range projects {
-			locks = append(locks, locking.PullRequestLock{
-				InternalLock:     BackendDBLock{OrgId: orgId, DB: tx},
-				CIService:        ciService,
-				Reporter:         reporting.NoopReporter{},
-				ProjectName:      project.Name,
-				ProjectNamespace: repoFullName,
-				PrNumber:         prNumber,
-			})
-		}
-		return locking.PerformLockingActionForProjects(locks, command)
+	return models.DB.WithRepositoryPRLocks(ctx, repoFullName, RepositoryLockTimeout, func(tx *models.Database) error {
+		return PerformProjectLocks(tx, orgId, ciService, repoFullName, prNumber, projects, command)
 	})
+}
+
+// PerformProjectLocks uses the caller's repository lock transaction.
+func PerformProjectLocks(tx *models.Database, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand) error {
+	locks := make([]locking.PullRequestLock, 0, len(projects))
+	for _, project := range projects {
+		locks = append(locks, locking.PullRequestLock{
+			InternalLock:     BackendDBLock{OrgId: orgId, DB: tx},
+			CIService:        ciService,
+			Reporter:         reporting.NoopReporter{},
+			ProjectName:      project.Name,
+			ProjectNamespace: repoFullName,
+			PrNumber:         prNumber,
+		})
+	}
+	return locking.PerformLockingActionForProjects(locks, command)
 }
 
 // LockFailureComment is the PR comment for an error from

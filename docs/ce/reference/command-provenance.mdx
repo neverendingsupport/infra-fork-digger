@@ -139,6 +139,42 @@ All upgraded replicas reserve the source in PostgreSQL before building an apply 
 
 The migration also guards the batch-origin insert used by backend `.nes.13`. A delayed writer or rollback to that version can take project locks, publish checks and allocate tokens or an empty batch, but it must insert the origin before it can create the first job. PostgreSQL refuses that insert for a rejected source. Triggers reject `UPDATE`, `DELETE` and `TRUNCATE` on `command_decisions` and on the `command_rejection_epoch` cutover row. A database role that can disable triggers or drop these tables can still erase them. Keep the migration and its triggers installed when rolling back. Before enabling the consumer, verify that all comment-triggered apply workflows go through Digger. Once a consumer can act on receipts, every subsequent sender must honor the fence, including during disaster recovery. Rolling back past mandatory origin capture, adding a direct comment workflow or restoring a database that lost decisions would let a settled command execute.
 
+## Read a plan rejected by a project lock
+
+Use `GET /api/repos/42/jobs?pr_number=123&source_comment_id=123456&command_rejection_version=2` for a created `digger plan` or `digger plan -p PROJECT` comment. Version 2 selects plan lock receipts. Version 1 continues to select apply receipts. A backend that only supports version 1 returns HTTP 400 for version 2.
+
+A positive response includes an empty, complete `command_provenance` manifest and a `command_rejection` with these fields:
+
+```json
+{
+  "version": 2,
+  "kind": "rejected_before_dispatch",
+  "reason": "project_locked",
+  "dispatch_fenced": true,
+  "repository_id": 6789,
+  "repo_full_name": "example/infra",
+  "pr_number": 123,
+  "source_comment_id": 123456,
+  "source_created_at": "2026-12-05T01:00:00Z",
+  "body_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "commit_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "command": "plan",
+  "app_id": 456,
+  "installation_id": 789,
+  "project": "network",
+  "lock_holder_pr": 234,
+  "proposed_job_count": 3
+}
+```
+
+In this example Digger prepared three jobs. It observed that open PR 234 held the lock on `network`, rolled back all changes to project locks from this delivery, and permanently fenced the source before creating any job. The holder could release the lock immediately afterward. Read the lock table separately if you need current ownership. Another comment or an automatic PR event on the same head can still plan independently.
+
+Match the repository ID and name, PR, commit, source ID, exact body digest, creation timestamp and original App installation before settling the command. A scoped comment must name the rejected project exactly. Digger requires equal creation and update timestamps on the signed creation event and a matching job for the conflicting project. A null or missing receipt, an empty batch list alone, an edited source, or a lock-failure reply leaves the command unresolved.
+
+The migration sets an immutable plan-specific timestamp. Only sources created strictly later qualify, including on redelivery. Before using this projection for recovery, verify that every comment-triggered plan sender uses the mandatory batch-origin insert. Keep its trigger and the decision table through rollback. Both the previous backend's insert and a new handler's admission prevent later rejection even if a sender loses its workflow response. If rejection wins, an older handler could still take locks or create an empty batch before PostgreSQL refuses its origin. It cannot create a job for that source. A sender that bypasses the origin or a database restore that loses decisions breaks this guarantee.
+
+After deployment, exercise a fresh comment against a controlled open lock and read its receipt through the authenticated production endpoint before enabling a consumer. Historical commands have no plan rejection receipt, including when their original replies survive.
+
 ## Workflow dispatch
 
 A project with several dependencies has one job shared by all of its parents. When the parents finish together, the backend commits a dispatch claim before calling GitHub. Only the caller that acquires that claim can send the workflow request. A late status report, including `created`, cannot erase the claim or permit another dispatch. Accepted status reports update the job's progress and workflow attempt together.

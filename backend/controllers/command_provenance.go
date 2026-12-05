@@ -15,8 +15,8 @@ import (
 func getCommandProvenance(c *gin.Context, orgID uint, repo *models.Repo) {
 	query := c.Request.URL.Query()
 	versions, includeRejection := query["command_rejection_version"]
-	if includeRejection && (len(versions) != 1 || versions[0] != "1") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "command_rejection_version must be 1"})
+	if includeRejection && (len(versions) != 1 || (versions[0] != "1" && versions[0] != "2")) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "command_rejection_version must be 1 or 2"})
 		return
 	}
 	if len(query["source_comment_id"]) != 1 || len(query["pr_number"]) != 1 {
@@ -29,7 +29,8 @@ func getCommandProvenance(c *gin.Context, orgID uint, repo *models.Repo) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "source_comment_id and pr_number must be positive integers"})
 		return
 	}
-	provenance, receipt, err := models.DB.GetCommandEvidence(orgID, repo, int(pr), commentID, includeRejection)
+	rejectionVersion, _ := strconv.Atoi(query.Get("command_rejection_version"))
+	provenance, receipt, err := models.DB.GetCommandEvidence(orgID, repo, int(pr), commentID, rejectionVersion)
 	if errors.Is(err, models.ErrProvenanceTooLarge) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "command execution history exceeds the evidence limit"})
 		return
