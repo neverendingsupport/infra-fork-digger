@@ -22,7 +22,7 @@ RUN go version
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    go build -ldflags="-X 'main.Version=${COMMIT_SHA}'" -o backend_exe ./ee/backend/
+    go build -ldflags="-X 'github.com/diggerhq/digger/backend/bootstrap.Version=${COMMIT_SHA}'" -o backend_exe ./ee/backend/
 
 # Multi-stage build will just copy the binary to an alpine image.
 FROM ubuntu:24.04 as runner

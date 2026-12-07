@@ -66,6 +66,10 @@ func commandFixtureApplySQL(t *testing.T, db *gorm.DB, path string) {
 	t.Helper()
 	body, err := os.ReadFile(path)
 	require.NoError(t, err)
+	if strings.HasPrefix(string(body), "-- atlas:txmode none\n") {
+		require.NoError(t, db.Exec(string(body)).Error, filepath.Base(path))
+		return
+	}
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
 		return tx.Exec(string(body)).Error
 	}), filepath.Base(path))

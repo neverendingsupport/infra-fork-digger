@@ -1,0 +1,66 @@
+---
+title: "Current PR plan projects and locks"
+description: "Read the projects a GitHub plan would lock, their current stored owners, and the inputs used to compute them."
+---
+
+Use this internal GET when a coordinator needs to know whether a PR would touch a project another PR already holds. Supply the head, base commit and target branch you observed on GitHub. If any has changed, fetch the PR again before deciding what it can do.
+
+```http
+GET /api/repos/42/pulls/123/plan-context?version=1&trigger=comment_plan&expected_head_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&expected_base_sha=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&expected_base_ref=main
+Authorization: Bearer <internal-secret>
+DIGGER_ORG_ID: <external-organisation-id>
+DIGGER_ORG_SOURCE: <external-organisation-source>
+DIGGER_USER_ID: <reader-id>
+```
+
+Enable the existing internal API with `DIGGER_ENABLE_API_ENDPOINTS=true`. `42` is the Digger repo ID from `GET /api/repos/`. The credential is the backend's shared `DIGGER_INTERNAL_SECRET` and can access other internal operations. Both the Community and Enterprise backends use the same endpoint. Digger checks the active organisation, repo, App and installation in PostgreSQL. It verifies the repository installation with an App JWT and reads PR metadata, changed files and Git objects with the installation token. An installed public repository uses these same checks. [GitHub repository installation lookup](https://docs.github.com/en/rest/apps/apps#get-a-repository-installation-for-the-authenticated-app)
+
+## Choose the plan trigger
+
+| Query | Meaning |
+| --- | --- |
+| `version=1` | Required. |
+| `trigger=comment_plan` | Projects for an unqualified `digger plan`. Add `project=<name>` for the existing single-project selector. |
+| `trigger=pull_request_plan` | Also supply `action=opened`, `reopened`, `synchronize` or `ready_for_review`. |
+| `expected_head_sha`, `expected_base_sha`, `expected_base_ref` | All required. Use lowercase 40-character Git SHAs and the exact target branch name. Retargeting a PR to another branch changes its generation even if both branches point to the same commit. |
+| `expected_input_fingerprint` | Optional lowercase SHA-256 value from a previous response. A changed configuration, relevant PR metadata or trigger produces a conflict. |
+| `extra_project` | Repeat for previously observed projects whose locks you need to check again. These exact names stay in the lock response even if the current configuration no longer lists them. |
+
+Digger reads the static root `digger.yml` or `digger.yaml` at the PR head. Explicit projects may use Terragrunt or OpenTofu. The evaluator follows the real command or PR-event selection order, including rename paths, include and exclude patterns, target branches and hard dependencies. The PR and repository metadata are read again after the short database snapshot. The GET reads Git objects directly and runs no checkout hooks.
+
+## Read a successful response
+
+The versioned JSON includes these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `provider_revision`, `observed_at` | Schema version, backend build revision and UTC time when the database observation returned. |
+| `repository` | `digger_repo_id`, `github_repository_id`, `full_name`, `default_branch`, `organisation_id`, `app_id` and `installation_id`. |
+| `pull_request` | `number`, `head_sha`, `base_sha` and `base_ref`. |
+| `inputs` | `trigger`, PR-event `action` when used, nullable `project_selector`, `config_identity` (head, path and blob), `config_digest` and `fingerprint`. `trigger_applicable` and optional `suppression_reason` cover the modeled trigger conditions. |
+| `plan_scope` | `complete: true`, `meaning: "project_lock_candidates"`, and sorted `projects` containing `name` and exact `resource`. A complete empty array means the supported plan context selects zero projects. |
+| `pr_locking` | `enabled` from the evaluated configuration and `backend: "backend_db"`. A disabled policy can still have stored rows. |
+| `locks` | `complete: true` means every requested key has an entry in `resources`. Each entry has `project`, `resource`, `state`, `owners` and, when inconclusive, `reason`. |
+
+A Ready preview on a draft describes the conditional post-Ready scope on the same head. A suppression reason can be `draft_pr`, `draft_updates_already_plan`, `pull_request_events_disabled` or `project_limit`. A future rebase or ref update needs another read on its published SHA.
+
+[Version 1 response fixtures](https://github.com/neverendingsupport/infra-fork-digger/tree/nes-main/backend/controllers/testdata/plan-context/v1) show PR 2 touching a project held by PR 77 and the same PR number at a different head touching an unlocked project. Both cases include the separate observation of PR 77.
+
+An `unlocked` resource had zero active rows. A `held` resource had one valid owner in this organisation. The owner has a `pr_number` and stable `row_id`. Multiple live rows produce `ambiguous` with `duplicate_live_rows`. A foreign organisation or invalid owner produces `unknown` with `foreign_organisation` or `invalid_owner`. Inconclusive resources expose an empty owners array. Evaluate each resource separately, including additional names. An inconclusive unrelated extra can coexist with a conclusive plan scope.
+
+These are Digger PR locks keyed by repository name and project. A closed PR can still hold a row. The table records neither the PR head nor the GitHub repository ID at the time the row was written. After a repository name is reused, verify the original command and plan independently before attributing work to a current PR. A released lock alone cannot establish a successful apply; a held lock alone cannot authorize an apply or unlock. Recheck the inputs and locks at the effect boundary. The normal Digger command still arbitrates concurrent lock acquisition.
+
+## Errors and limits
+
+The endpoint's errors contain `version` and `reason`. The existing authentication middleware can return a plain-text denial before the route runs.
+
+| HTTP | Reasons and next step |
+| --- | --- |
+| 400 | `invalid_repository_or_pr`, `invalid_query`, `invalid_version`, `invalid_generation`, `invalid_project`. Correct the input and retry. |
+| 403, 404 | `installation_mismatch`, `repository_binding_unavailable`, `repository_or_pull_unavailable`. Check the installation, organisation headers and canonical repo. |
+| 409 | `generation_changed`, `repository_identity_changed`, `inputs_changed`. Refresh the PR and configuration identity. |
+| 413 | `request_budget_exceeded`, `scope_budget_exceeded`, `response_budget_exceeded`. The requested observation exceeded a limit. No truncated scope is returned. |
+| 422 | `unsupported_parameter`, `unsupported_trigger`, `unsupported_selector`, `selector_not_impacted`, `unsupported_project`, `unsupported_pull_request`, `unsupported_configuration`, `unsupported_cached_configuration`, `unsupported_generated_configuration`, `unsupported_checkout_attributes`, `unsupported_match_pattern`, `unsupported_workflow` or `indeterminate_dependencies`. Inspect the indicated input. The last reason identifies an input for which Digger's existing hard dependency traversal can return different projects. [Dependency traversal issue](https://github.com/neverendingsupport/infra-fork-digger/issues/70) |
+| 503 | `scope_inputs_unavailable`, `observation_unavailable`, `observation_deadline`. Retry with current inputs after the provider or database recovers. For `provider_revision_unavailable`, use a backend built with its source commit. |
+
+A request has one 10-second deadline, including token issuance, GitHub pagination and SQL. The query is limited to 32 KiB and 128 additional project names. The evaluator accepts at most 512 configured projects, 1,024 dependency edges, 3,000 changed files and 1,000,000 expanded pattern/file comparisons. The root Git tree may have up to 4,096 entries. The config and root attributes may each use 256 KiB. Each provider response is capped at 4 MiB, with 24 MiB and 64 underlying requests per observation. The encoded API response is capped at 1 MiB. Up to 640 distinct project keys of at most 256 bytes each share one lock query. A 512-project test with 128 additional keys made 11 GitHub requests, the same as the small static fixture. [GitHub changed-files limit](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests-files)

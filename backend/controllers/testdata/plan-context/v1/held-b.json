@@ -1,0 +1,58 @@
+{
+  "version": 1,
+  "provider_revision": "fixture-revision",
+  "observed_at": "2026-12-06T00:00:00Z",
+  "repository": {
+    "digger_repo_id": 42,
+    "github_repository_id": 10,
+    "full_name": "owner/repo",
+    "organisation_id": 7,
+    "app_id": 17,
+    "installation_id": 29,
+    "default_branch": "main"
+  },
+  "pull_request": {
+    "number": 77,
+    "head_sha": "3333333333333333333333333333333333333333",
+    "base_sha": "1111111111111111111111111111111111111111",
+    "base_ref": "main"
+  },
+  "inputs": {
+    "trigger": "comment_plan",
+    "project_selector": null,
+    "fingerprint": "b99e44be11d01deac041313721d042c152f4e8fd06918ecb8f8843c4c62d3eec",
+    "config_identity": "3333333333333333333333333333333333333333:digger.yml@2fc009a6f955604af84d0743833cf169ba838c5a",
+    "config_digest": "b7a23de09cf67209d369532d8cec04496c1cbdce4df2ca8a4d6768837f2b5585",
+    "trigger_applicable": true
+  },
+  "plan_scope": {
+    "complete": true,
+    "meaning": "project_lock_candidates",
+    "projects": [
+      {
+        "name": "alpha",
+        "resource": "owner/repo#alpha"
+      }
+    ]
+  },
+  "pr_locking": {
+    "enabled": true,
+    "backend": "backend_db"
+  },
+  "locks": {
+    "complete": true,
+    "resources": [
+      {
+        "project": "alpha",
+        "resource": "owner/repo#alpha",
+        "state": "held",
+        "owners": [
+          {
+            "row_id": 321,
+            "pr_number": 77
+          }
+        ]
+      }
+    ]
+  }
+}

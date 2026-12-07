@@ -203,11 +203,16 @@ func (projectLock *PullRequestLock) ForceUnlock() error {
 }
 
 func (projectLock *PullRequestLock) projectId() string {
-	return projectLock.ProjectNamespace + "#" + projectLock.ProjectName
+	return projectLock.LockId()
 }
 
 func (projectLock *PullRequestLock) LockId() string {
-	return projectLock.ProjectNamespace + "#" + projectLock.ProjectName
+	return ProjectLockResource(projectLock.ProjectNamespace, projectLock.ProjectName)
+}
+
+// ProjectLockResource returns the exact resource used by the project lock stores.
+func ProjectLockResource(namespace, project string) string {
+	return namespace + "#" + project
 }
 
 // DoEnvVarsExist return true if any of env vars do exist, false otherwise

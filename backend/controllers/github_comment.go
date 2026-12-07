@@ -309,7 +309,7 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		impactedProjectsSourceMapping,
 	)
 
-	impactedProjectsForComment, err := generic.FilterOutProjectsFromComment(allImpactedProjects, commentBody)
+	impactedProjectsForComment, err := generic.CommentLockProjects(allImpactedProjects, commentBody, defaultBranch, targetBranch)
 	if err != nil {
 		slog.Error("Error filtering out projects from comment",
 			"issueNumber", issueNumber,
@@ -318,8 +318,6 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		commentReporterManager.UpdateComment(fmt.Sprintf(":x: Error filtering out projects from comment: %v", err))
 		return fmt.Errorf("error filtering out projects from comment")
 	}
-
-	impactedProjectsForComment = generic.FilterTargetBranchForImpactedProjects(impactedProjectsForComment, defaultBranch, targetBranch)
 
 	slog.Info("Issue comment event processed successfully",
 		"issueNumber", issueNumber,

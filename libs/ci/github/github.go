@@ -1199,7 +1199,6 @@ func ProcessGitHubEvent(ghEvent interface{}, diggerConfig *digger_config.DiggerC
 }
 
 func ProcessGitHubPullRequestEvent(payload *github.PullRequestEvent, diggerConfig *digger_config.DiggerConfig, dependencyGraph graph.Graph[string, digger_config.Project], ciService ci.PullRequestService) ([]digger_config.Project, map[string]digger_config.ProjectToSourceMapping, int, error) {
-	var impactedProjects []digger_config.Project
 	var prNumber int
 	prNumber = *payload.PullRequest.Number
 	defaultBranch := *payload.Repo.DefaultBranch
@@ -1216,32 +1215,15 @@ func ProcessGitHubPullRequestEvent(payload *github.PullRequestEvent, diggerConfi
 		return nil, nil, prNumber, fmt.Errorf("could not get changed files")
 	}
 
-	impactedProjects, impactedProjectsSourceLocations := diggerConfig.GetModifiedProjects(changedFiles)
-	slog.Info("identified directly impacted projects",
-		"count", len(impactedProjects),
-		"prNumber", prNumber)
-
-	impactedProjects = generic.FilterTargetBranchForImpactedProjects(impactedProjects, defaultBranch, targetBranch)
-
-	if diggerConfig.DependencyConfiguration.Mode == digger_config.DependencyConfigurationHard {
-		slog.Debug("using hard dependency mode, finding all dependent projects", "prNumber", prNumber)
-		originalCount := len(impactedProjects)
-
-		impactedProjects, err = generic.FindAllProjectsDependantOnImpactedProjects(impactedProjects, dependencyGraph)
-		if err != nil {
-			slog.Error("failed to find all projects dependant on impacted projects",
-				"error", err,
-				"prNumber", prNumber)
-			return nil, nil, prNumber, fmt.Errorf("failed to find all projects dependant on impacted projects")
-		}
-
-		slog.Info("dependencies resolved",
-			"originalCount", originalCount,
-			"totalCount", len(impactedProjects),
-			"prNumber", prNumber)
+	direct, locations := diggerConfig.GetModifiedProjects(changedFiles)
+	slog.Info("identified directly impacted projects", "count", len(direct), "prNumber", prNumber)
+	impactedProjects, err := generic.ExpandImpactedProjects(diggerConfig, dependencyGraph, direct, defaultBranch, &targetBranch)
+	if err != nil {
+		slog.Error("failed to find all projects dependant on impacted projects", "error", err, "prNumber", prNumber)
+		return nil, nil, prNumber, fmt.Errorf("failed to find all projects dependant on impacted projects")
 	}
-
-	return impactedProjects, impactedProjectsSourceLocations, prNumber, nil
+	slog.Info("resolved PR projects", "totalCount", len(impactedProjects), "prNumber", prNumber)
+	return impactedProjects, locations, prNumber, nil
 }
 
 func ProcessGitHubPushEvent(payload *github.PushEvent, diggerConfig *digger_config.DiggerConfig, dependencyGraph graph.Graph[string, digger_config.Project], ciService ci.PullRequestService) ([]digger_config.Project, map[string]digger_config.ProjectToSourceMapping, *digger_config.Project, int, error) {
