@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log"
+	net "net/http"
+	"os"
+
 	"github.com/bradleyfalzon/ghinstallation/v2"
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/backend/utils"
 	"github.com/google/go-github/v61/github"
-	"log"
-	net "net/http"
-	"os"
 )
 
 type DiggerGithubEEClientProvider struct {
@@ -39,39 +40,13 @@ func getGithubEnterpriseUrls(githubHostname string) (string, string) {
 }
 
 func (gh DiggerGithubEEClientProvider) Get(githubAppId int64, installationId int64) (*github.Client, *string, error) {
-	githubAppPrivateKey := ""
-	githubAppPrivateKeyB64 := os.Getenv("GITHUB_APP_PRIVATE_KEY_BASE64")
-
-	if githubAppPrivateKeyB64 == "" {
-		log.Printf("Info: could not find env variable for private key, attempting to find via connection ID")
-		connectionEnc, err := models.DB.GetVCSConnection(githubAppId)
-		if err != nil {
-			log.Printf("could not find app using app id: %v", githubAppId)
-			return nil, nil, fmt.Errorf("could not find app using app id: %v", githubAppId)
-		}
-
-		secret := os.Getenv("DIGGER_ENCRYPTION_SECRET")
-		if secret == "" {
-			log.Printf("ERROR: no encryption secret specified, please specify DIGGER_ENCRYPTION_SECRET as 32 bytes base64 string")
-			return nil, nil, fmt.Errorf("ERROR: no encryption secret specified, please specify DIGGER_ENCRYPTION_SECRET as 32 bytes base64 string")
-		}
-		connection, err := utils.DecryptConnection(connectionEnc, []byte(secret))
-		if err != nil {
-			log.Printf("could not decrypt connection value: %v", err)
-			return nil, nil, fmt.Errorf("could not decrypt connection value")
-		}
-
-		githubAppPrivateKeyB64 = connection.PrivateKeyBase64
-	}
-
-	decodedBytes, err := base64.StdEncoding.DecodeString(githubAppPrivateKeyB64)
+	key, err := gh.AppSigningKey(context.Background(), githubAppId)
 	if err != nil {
-		return nil, nil, fmt.Errorf("error initialising github app installation: please set GITHUB_APP_PRIVATE_KEY_BASE64 env variable\n")
+		return nil, nil, err
 	}
-	githubAppPrivateKey = string(decodedBytes)
 
 	tr := net.DefaultTransport
-	itr, err := ghinstallation.New(tr, githubAppId, installationId, []byte(githubAppPrivateKey))
+	itr, err := ghinstallation.New(tr, githubAppId, installationId, key)
 	if err != nil {
 		return nil, nil, fmt.Errorf("error initialising github app installation: %v\n", err)
 	}
@@ -97,6 +72,39 @@ func (gh DiggerGithubEEClientProvider) Get(githubAppId int64, installationId int
 	token, err := itr.Token(context.Background())
 
 	return ghClient, &token, nil
+}
+
+// AppSigningKey resolves this App's environment or stored connection key.
+func (gh DiggerGithubEEClientProvider) AppSigningKey(ctx context.Context, githubAppId int64) ([]byte, error) {
+	githubAppPrivateKeyB64 := os.Getenv("GITHUB_APP_PRIVATE_KEY_BASE64")
+
+	if githubAppPrivateKeyB64 == "" {
+		log.Printf("Info: could not find env variable for private key, attempting to find via connection ID")
+		connectionEnc, err := (&models.Database{GormDB: models.DB.GormDB.WithContext(ctx)}).GetVCSConnection(githubAppId)
+		if err != nil {
+			log.Printf("could not find app using app id: %v", githubAppId)
+			return nil, fmt.Errorf("could not find app using app id: %v", githubAppId)
+		}
+
+		secret := os.Getenv("DIGGER_ENCRYPTION_SECRET")
+		if secret == "" {
+			log.Printf("ERROR: no encryption secret specified, please specify DIGGER_ENCRYPTION_SECRET as 32 bytes base64 string")
+			return nil, fmt.Errorf("ERROR: no encryption secret specified, please specify DIGGER_ENCRYPTION_SECRET as 32 bytes base64 string")
+		}
+		connection, err := utils.DecryptConnection(connectionEnc, []byte(secret))
+		if err != nil {
+			log.Printf("could not decrypt connection value: %v", err)
+			return nil, fmt.Errorf("could not decrypt connection value")
+		}
+
+		githubAppPrivateKeyB64 = connection.PrivateKeyBase64
+	}
+
+	decodedBytes, err := base64.StdEncoding.DecodeString(githubAppPrivateKeyB64)
+	if err != nil {
+		return nil, fmt.Errorf("error initialising github app installation: please set GITHUB_APP_PRIVATE_KEY_BASE64 env variable\n")
+	}
+	return decodedBytes, nil
 }
 
 func (gh DiggerGithubEEClientProvider) FetchCredentials(githubAppId string) (string, string, string, string, error) {

@@ -22,7 +22,7 @@ RUN go version
 
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    go build -ldflags="-X 'main.Version=${COMMIT_SHA}'" -o backend_exe ./backend/
+    go build -ldflags="-X 'github.com/diggerhq/digger/backend/bootstrap.Version=${COMMIT_SHA}'" -o backend_exe ./backend/
 
 # Build the projects refresh service binary and ship it in the image.
 # This is required for "project cache local exec" mode, which expects to exec

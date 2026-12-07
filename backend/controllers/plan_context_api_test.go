@@ -607,3 +607,13 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 		require.Equal(t, planContextAPITestInitialCalls, f.github.requests())
 	})
 }
+
+func TestPlanContextRequiresProviderRevision(t *testing.T) {
+	for _, revision := range []string{"", "dev"} {
+		_, err := (DiggerController{}).readPlanContext(t.Context(), revision, planContextRequest{}, "", "")
+		var failure *planContextScopeError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusServiceUnavailable, failure.Status)
+		require.Equal(t, "provider_revision_unavailable", failure.Reason)
+	}
+}

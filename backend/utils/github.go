@@ -44,27 +44,13 @@ func (gh DiggerGithubRealClientProvider) Get(githubAppId int64, installationId i
 		"installationId", installationId,
 	)
 
-	githubAppPrivateKey := ""
-	githubAppPrivateKeyB64 := os.Getenv("GITHUB_APP_PRIVATE_KEY_BASE64")
-	if githubAppPrivateKeyB64 != "" {
-		decodedBytes, err := base64.StdEncoding.DecodeString(githubAppPrivateKeyB64)
-		if err != nil {
-			slog.Error("Failed to decode GITHUB_APP_PRIVATE_KEY_BASE64", "error", err)
-			return nil, nil, fmt.Errorf("error initialising github app installation: please set GITHUB_APP_PRIVATE_KEY_BASE64 env variable\n")
-		}
-		githubAppPrivateKey = string(decodedBytes)
-	} else {
-		githubAppPrivateKey = os.Getenv("GITHUB_APP_PRIVATE_KEY")
-		if githubAppPrivateKey != "" {
-			slog.Warn("GITHUB_APP_PRIVATE_KEY will be deprecated in future releases, please use GITHUB_APP_PRIVATE_KEY_BASE64 instead")
-		} else {
-			slog.Error("Missing GitHub app private key", "required", "GITHUB_APP_PRIVATE_KEY_BASE64")
-			return nil, nil, fmt.Errorf("error initialising github app installation: please set GITHUB_APP_PRIVATE_KEY_BASE64 env variable\n")
-		}
+	key, err := gh.AppSigningKey(context.Background(), githubAppId)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	tr := net.DefaultTransport
-	itr, err := ghinstallation.New(tr, githubAppId, installationId, []byte(githubAppPrivateKey))
+	itr, err := ghinstallation.New(tr, githubAppId, installationId, key)
 	if err != nil {
 		slog.Error("Failed to initialize GitHub app installation",
 			"githubAppId", githubAppId,
@@ -100,6 +86,18 @@ func (gh DiggerGithubRealClientProvider) Get(githubAppId int64, installationId i
 	)
 
 	return ghClient, &token, nil
+}
+
+// AppSigningKey resolves the same signing key used for installation clients.
+func (gh DiggerGithubRealClientProvider) AppSigningKey(_ context.Context, _ int64) ([]byte, error) {
+	if encoded := os.Getenv("GITHUB_APP_PRIVATE_KEY_BASE64"); encoded != "" {
+		return base64.StdEncoding.DecodeString(encoded)
+	}
+	if pem := os.Getenv("GITHUB_APP_PRIVATE_KEY"); pem != "" {
+		slog.Warn("GITHUB_APP_PRIVATE_KEY will be deprecated; use GITHUB_APP_PRIVATE_KEY_BASE64")
+		return []byte(pem), nil
+	}
+	return nil, fmt.Errorf("GitHub App private key is missing")
 }
 
 func (gh DiggerGithubRealClientProvider) FetchCredentials(githubAppId string) (string, string, string, string, error) {

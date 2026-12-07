@@ -11,7 +11,7 @@ description: "Read the orchestrator API and the NES internal recovery routes."
 
 ## Authorization
 
-The policy routes below use admin or access tokens. The NES fork also provides [command provenance](./command-provenance) through the internal jobs API and [dependency reconciliation](./command-provenance#reconcile-a-historical-batch) for failed batches. These internal routes have separate credentials and organisation headers.
+The policy routes below use admin or access tokens. The NES fork also provides [command provenance](./command-provenance) through the internal jobs API and [dependency reconciliation](./command-provenance#reconcile-a-historical-batch) for failed batches. These internal routes have separate credentials and organisation headers. To read the projects a current PR would plan and the owners of their stored PR locks, use [Current PR plan projects and locks](/ce/reference/plan-context).
 
 Every request you make to the API must include a Bearer token for authorization. You can pass this token in the headers of your HTTP request with the key `Authorization` and the value `Bearer YOUR_TOKEN`.
 
