@@ -1,6 +1,7 @@
 package generic
 
 import (
+	"context"
 	"fmt"
 	"github.com/diggerhq/digger/libs/ci"
 	"github.com/diggerhq/digger/libs/digger_config"
@@ -28,20 +29,15 @@ type ProcessIssueCommentEventResult struct {
 }
 
 func ProcessIssueCommentEvent(prNumber int, diggerConfig *digger_config.DiggerConfig, dependencyGraph graph.Graph[string, digger_config.Project], ciService ci.PullRequestService) (*ProcessIssueCommentEventResult, error) {
-	var impactedProjects []digger_config.Project
 	changedFiles, err := ciService.GetChangedFiles(prNumber)
 
 	if err != nil {
 		return &ProcessIssueCommentEventResult{}, fmt.Errorf("could not get changed files")
 	}
 
-	impactedProjects, impactedProjectsSourceMapping := diggerConfig.GetModifiedProjects(changedFiles)
-
-	if diggerConfig.DependencyConfiguration.Mode == digger_config.DependencyConfigurationHard {
-		impactedProjects, err = FindAllProjectsDependantOnImpactedProjects(impactedProjects, dependencyGraph)
-		if err != nil {
-			return &ProcessIssueCommentEventResult{}, fmt.Errorf("failed to find all projects dependant on impacted projects")
-		}
+	impactedProjects, impactedProjectsSourceMapping, err := ImpactedProjectsForFiles(context.Background(), diggerConfig, dependencyGraph, changedFiles, "", nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ProcessIssueCommentEventResult{
@@ -50,6 +46,29 @@ func ProcessIssueCommentEvent(prNumber int, diggerConfig *digger_config.DiggerCo
 		impactedProjects,
 	}, nil
 
+}
+
+// ImpactedProjectsForFiles filters the PR event's target branch before expanding
+// hard dependencies. Comments defer branch filtering until after command selection.
+func ImpactedProjectsForFiles(ctx context.Context, config *digger_config.DiggerConfig, dependencies graph.Graph[string, digger_config.Project], files []string, defaultBranch string, prTargetBranch *string) ([]digger_config.Project, map[string]digger_config.ProjectToSourceMapping, error) {
+	projects, locations, err := config.GetModifiedProjectsContext(ctx, files)
+	if err != nil {
+		return nil, nil, err
+	}
+	projects, err = ExpandImpactedProjects(config, dependencies, projects, defaultBranch, prTargetBranch)
+	return projects, locations, err
+}
+
+// ExpandImpactedProjects preserves the trigger-specific branch filter before dependency expansion.
+func ExpandImpactedProjects(config *digger_config.DiggerConfig, dependencies graph.Graph[string, digger_config.Project], projects []digger_config.Project, defaultBranch string, prTargetBranch *string) ([]digger_config.Project, error) {
+	var err error
+	if prTargetBranch != nil {
+		projects = FilterTargetBranchForImpactedProjects(projects, defaultBranch, *prTargetBranch)
+	}
+	if config.DependencyConfiguration.Mode == digger_config.DependencyConfigurationHard {
+		projects, err = FindAllProjectsDependantOnImpactedProjects(projects, dependencies)
+	}
+	return projects, err
 }
 
 func FindAllProjectsDependantOnImpactedProjects(impactedProjects []digger_config.Project, dependencyGraph graph.Graph[string, digger_config.Project]) ([]digger_config.Project, error) {

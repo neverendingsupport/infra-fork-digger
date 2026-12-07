@@ -68,3 +68,12 @@ func FilterOutProjectsFromComment(impactedProjects []digger_config.Project, comm
 	return impactedProjects, nil
 
 }
+
+// CommentLockProjects applies the command selector before the comment's final target branch filter.
+func CommentLockProjects(projects []digger_config.Project, comment, defaultBranch, targetBranch string) ([]digger_config.Project, error) {
+	selected, err := FilterOutProjectsFromComment(projects, comment)
+	if err != nil {
+		return nil, err
+	}
+	return FilterTargetBranchForImpactedProjects(selected, defaultBranch, targetBranch), nil
+}

@@ -1,6 +1,7 @@
 package digger_config
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1003,6 +1004,12 @@ type ProjectToSourceMapping struct {
 }
 
 func (c *DiggerConfig) GetModifiedProjects(changedFiles []string) ([]Project, map[string]ProjectToSourceMapping) {
+	projects, locations, _ := c.GetModifiedProjectsContext(context.Background(), changedFiles)
+	return projects, locations
+}
+
+// GetModifiedProjectsContext permits a bounded observation to stop file matching.
+func (c *DiggerConfig) GetModifiedProjectsContext(ctx context.Context, changedFiles []string) ([]Project, map[string]ProjectToSourceMapping, error) {
 	slog.Info("finding modified projects", "changedFilesCount", len(changedFiles))
 
 	var result []Project
@@ -1037,6 +1044,9 @@ func (c *DiggerConfig) GetModifiedProjects(changedFiles []string) ([]Project, ma
 		}
 
 		for _, changedFile := range changedFiles {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
 			// all our patterns are the globale dir pattern + the include patterns specified by user
 			if MatchIncludeExcludePatternsToFile(changedFile, includePatterns, excludePatterns) {
 				if !isProjectAdded {
@@ -1065,7 +1075,7 @@ func (c *DiggerConfig) GetModifiedProjects(changedFiles []string) ([]Project, ma
 	slog.Info("found modified projects",
 		"count", len(result),
 		"changedFilesCount", len(changedFiles))
-	return result, mapping
+	return result, mapping, ctx.Err()
 }
 
 func (c *DiggerConfig) GetDirectory(projectName string) string {
