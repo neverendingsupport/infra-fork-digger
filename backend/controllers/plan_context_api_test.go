@@ -519,6 +519,7 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 			{name: "missing user", header: "DIGGER_USER_ID", status: 400},
 			{name: "write method", method: http.MethodPost, status: 404},
 			{name: "invalid PR number", pr: "0", status: 400, reason: "invalid_repository_or_pr"},
+			{name: "overflowing PR number", pr: "2147483648", status: 400, reason: "invalid_repository_or_pr"},
 			{name: "missing version", query: strings.Replace(valid, "&version=1", "", 1), status: 400, reason: "invalid_version"},
 			{name: "duplicate scalar", query: valid + "&version=1", status: 400, reason: "invalid_query"},
 			{name: "malformed encoding", query: valid + "&project=%Q", status: 400, reason: "invalid_query"},
@@ -615,5 +616,15 @@ func TestPlanContextRequiresProviderRevision(t *testing.T) {
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, http.StatusServiceUnavailable, failure.Status)
 		require.Equal(t, "provider_revision_unavailable", failure.Reason)
+	}
+}
+
+func TestPlanContextRepositoryIDRange(t *testing.T) {
+	query := planContextAPITestQuery().Encode()
+	for _, id := range []string{"18446744073709551615", "9223372036854775808", "42\n"} {
+		_, err := readPlanContextRequest(id, "2", query)
+		var failure *planContextScopeError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, "invalid_repository_or_pr", failure.Reason)
 	}
 }

@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"encoding/hex"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,7 +29,7 @@ func readPlanContextRequest(repo, pr, rawQuery string) (planContextRequest, erro
 	var request planContextRequest
 	repoID, err := strconv.ParseUint(repo, 10, 63)
 	number, numberErr := strconv.ParseUint(pr, 10, 31)
-	if err != nil || numberErr != nil || repoID == 0 || number == 0 {
+	if err != nil || numberErr != nil || repoID == 0 || repoID > math.MaxUint || number == 0 {
 		return request, contextError(http.StatusBadRequest, "invalid_repository_or_pr")
 	}
 	if len(rawQuery) > 32*1024 {
@@ -57,21 +58,35 @@ func readPlanContextRequest(repo, pr, rawQuery string) (planContextRequest, erro
 	}
 	request = planContextRequest{
 		repoID: uint(repoID), pr: int(number),
-		trigger: query.Get("trigger"), action: query.Get("action"), selector: query.Get("project"),
-		head: query.Get("expected_head_sha"), base: query.Get("expected_base_sha"),
+		selector: query.Get("project"),
+		head:     query.Get("expected_head_sha"), base: query.Get("expected_base_sha"),
 		baseRef: query.Get("expected_base_ref"), fingerprint: query.Get("expected_input_fingerprint"),
 		extra: query["extra_project"],
 	}
 	if !planContextHex(request.head, 40) || !planContextHex(request.base, 40) || request.baseRef == "" || len(request.baseRef) > 1024 || strings.IndexFunc(request.baseRef, unicode.IsControl) >= 0 || (request.fingerprint != "" && !planContextHex(request.fingerprint, 64)) {
 		return request, contextError(http.StatusBadRequest, "invalid_generation")
 	}
-	switch request.trigger {
+	switch query.Get("trigger") {
 	case "comment_plan":
-		if request.action != "" {
+		request.trigger = "comment_plan"
+		if query.Has("action") {
 			return request, contextError(http.StatusUnprocessableEntity, "unsupported_trigger")
 		}
 	case "pull_request_plan":
-		if !slices.Contains([]string{"opened", "reopened", "synchronize", "ready_for_review"}, request.action) || request.selector != "" {
+		request.trigger = "pull_request_plan"
+		switch query.Get("action") {
+		case "opened":
+			request.action = "opened"
+		case "reopened":
+			request.action = "reopened"
+		case "synchronize":
+			request.action = "synchronize"
+		case "ready_for_review":
+			request.action = "ready_for_review"
+		default:
+			return request, contextError(http.StatusUnprocessableEntity, "unsupported_trigger")
+		}
+		if request.selector != "" {
 			return request, contextError(http.StatusUnprocessableEntity, "unsupported_trigger")
 		}
 	default:

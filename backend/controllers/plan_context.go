@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/diggerhq/digger/backend/middleware"
@@ -81,7 +82,7 @@ func (d DiggerController) RegisterPlanContextAPI(repos *gin.RouterGroup, revisio
 		defer cancel()
 		q, err := readPlanContextRequest(c.Param("repo_id"), c.Param("pr_number"), c.Request.URL.RawQuery)
 		if err != nil {
-			writePlanContextError(c, err)
+			writePlanContextError(c, q, err)
 			return
 		}
 		body, err := d.readPlanContext(ctx, revision, q,
@@ -90,7 +91,7 @@ func (d DiggerController) RegisterPlanContextAPI(repos *gin.RouterGroup, revisio
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			}
-			writePlanContextError(c, err)
+			writePlanContextError(c, q, err)
 			return
 		}
 		slog.Info("Read pull request plan context", "repoId", q.repoID, "prNumber", q.pr, "trigger", q.trigger)
@@ -181,7 +182,7 @@ func (d DiggerController) readPlanContext(ctx context.Context, revision string, 
 	return body, nil
 }
 
-func writePlanContextError(c *gin.Context, err error) {
+func writePlanContextError(c *gin.Context, q planContextRequest, err error) {
 	status, reason := http.StatusServiceUnavailable, "observation_unavailable"
 	var failure *planContextScopeError
 	switch {
@@ -196,6 +197,7 @@ func writePlanContextError(c *gin.Context, err error) {
 	case errors.Is(err, context.DeadlineExceeded):
 		reason = "observation_deadline"
 	}
-	slog.Info("Pull request plan context unavailable", "repoId", c.Param("repo_id"), "prNumber", c.Param("pr_number"), "reason", reason)
+	safeReason := strings.ReplaceAll(strings.ReplaceAll(reason, "\r", ""), "\n", "")
+	slog.Info("Pull request plan context unavailable", "repoId", q.repoID, "prNumber", q.pr, "reason", safeReason)
 	c.AbortWithStatusJSON(status, gin.H{"version": 1, "reason": reason})
 }
