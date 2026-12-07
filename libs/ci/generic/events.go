@@ -1,7 +1,6 @@
 package generic
 
 import (
-	"context"
 	"fmt"
 	"github.com/diggerhq/digger/libs/ci"
 	"github.com/diggerhq/digger/libs/digger_config"
@@ -35,9 +34,10 @@ func ProcessIssueCommentEvent(prNumber int, diggerConfig *digger_config.DiggerCo
 		return &ProcessIssueCommentEventResult{}, fmt.Errorf("could not get changed files")
 	}
 
-	impactedProjects, impactedProjectsSourceMapping, err := ImpactedProjectsForFiles(context.Background(), diggerConfig, dependencyGraph, changedFiles, "", nil)
+	impactedProjects, impactedProjectsSourceMapping := diggerConfig.GetModifiedProjects(changedFiles)
+	impactedProjects, err = ExpandImpactedProjects(diggerConfig, dependencyGraph, impactedProjects, "", nil)
 	if err != nil {
-		return nil, err
+		return &ProcessIssueCommentEventResult{}, fmt.Errorf("failed to find all projects dependant on impacted projects")
 	}
 
 	return &ProcessIssueCommentEventResult{
@@ -46,17 +46,6 @@ func ProcessIssueCommentEvent(prNumber int, diggerConfig *digger_config.DiggerCo
 		impactedProjects,
 	}, nil
 
-}
-
-// ImpactedProjectsForFiles filters the PR event's target branch before expanding
-// hard dependencies. Comments defer branch filtering until after command selection.
-func ImpactedProjectsForFiles(ctx context.Context, config *digger_config.DiggerConfig, dependencies graph.Graph[string, digger_config.Project], files []string, defaultBranch string, prTargetBranch *string) ([]digger_config.Project, map[string]digger_config.ProjectToSourceMapping, error) {
-	projects, locations, err := config.GetModifiedProjectsContext(ctx, files)
-	if err != nil {
-		return nil, nil, err
-	}
-	projects, err = ExpandImpactedProjects(config, dependencies, projects, defaultBranch, prTargetBranch)
-	return projects, locations, err
 }
 
 // ExpandImpactedProjects preserves the trigger-specific branch filter before dependency expansion.

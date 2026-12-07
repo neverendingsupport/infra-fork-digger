@@ -319,7 +319,6 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		return fmt.Errorf("error filtering out projects from comment")
 	}
 
-
 	slog.Info("Issue comment event processed successfully",
 		"issueNumber", issueNumber,
 		"impactedProjectCount", len(impactedProjectsForComment),

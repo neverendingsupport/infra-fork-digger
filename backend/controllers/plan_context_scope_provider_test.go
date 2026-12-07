@@ -174,3 +174,22 @@ func TestPlanContextFingerprintBindsInputs(t *testing.T) {
 	files[1].Filename = github.String("c")
 	require.NotEqual(t, base, read(scopeParityYAML, "comment_plan", ""))
 }
+
+func TestPlanContextResponseBudgetAtEveryProviderRead(t *testing.T) {
+	for _, endpoint := range []string{"/files", "/commits/", "/trees/", "/blobs/"} {
+		t.Run(endpoint, func(t *testing.T) {
+			repo, pr := scopeTestPR(staleSha)
+			pr.ChangedFiles = github.Int(0)
+			standard := scopeTestTransport(t, staleSha, scopeParityYAML, []*github.CommitFile{}, func(*http.Request) (*http.Response, error) { t.Fatal("unexpected request"); return nil, nil })
+			client := github.NewClient(&http.Client{Transport: commandOriginTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.URL.Path, endpoint) {
+					return nil, errPlanContextResponseBudget
+				}
+				return standard(r)
+			})})
+			result, err := evaluatePlanContextScope(t.Context(), client, repo, pr, "comment_plan", "", "")
+			require.Nil(t, result)
+			require.EqualError(t, err, "scope_budget_exceeded")
+		})
+	}
+}

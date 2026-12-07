@@ -1215,8 +1215,15 @@ func ProcessGitHubPullRequestEvent(payload *github.PullRequestEvent, diggerConfi
 		return nil, nil, prNumber, fmt.Errorf("could not get changed files")
 	}
 
-	impactedProjects, locations, err := generic.ImpactedProjectsForFiles(context.Background(), diggerConfig, dependencyGraph, changedFiles, defaultBranch, &targetBranch)
-	return impactedProjects, locations, prNumber, err
+	direct, locations := diggerConfig.GetModifiedProjects(changedFiles)
+	slog.Info("identified directly impacted projects", "count", len(direct), "prNumber", prNumber)
+	impactedProjects, err := generic.ExpandImpactedProjects(diggerConfig, dependencyGraph, direct, defaultBranch, &targetBranch)
+	if err != nil {
+		slog.Error("failed to find all projects dependant on impacted projects", "error", err, "prNumber", prNumber)
+		return nil, nil, prNumber, fmt.Errorf("failed to find all projects dependant on impacted projects")
+	}
+	slog.Info("resolved PR projects", "totalCount", len(impactedProjects), "prNumber", prNumber)
+	return impactedProjects, locations, prNumber, nil
 }
 
 func ProcessGitHubPushEvent(payload *github.PushEvent, diggerConfig *digger_config.DiggerConfig, dependencyGraph graph.Graph[string, digger_config.Project], ciService ci.PullRequestService) ([]digger_config.Project, map[string]digger_config.ProjectToSourceMapping, *digger_config.Project, int, error) {

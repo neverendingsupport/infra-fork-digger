@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -16,6 +17,15 @@ const (
 	planContextMaxConfigBytes = 256 << 10
 	planContextMaxPathBytes   = 4096
 )
+
+var errPlanContextResponseBudget = errors.New("GitHub response budget exceeded")
+
+func scopeReadError(err error) error {
+	if errors.Is(err, errPlanContextResponseBudget) {
+		return scopeBudget()
+	}
+	return scopeUnavailable()
+}
 
 type planContextScopeError struct {
 	Status int
@@ -38,11 +48,17 @@ func scopeUnsupported(reason string) error {
 // and present its target as a regular file.
 func planContextConfig(ctx context.Context, client *github.Client, owner, repo, head string) (string, []byte, error) {
 	commit, _, err := client.Git.GetCommit(ctx, owner, repo, head)
-	if err != nil || commit.GetSHA() != head || commit.GetTree().GetSHA() == "" {
+	if err != nil {
+		return "", nil, scopeReadError(err)
+	}
+	if commit.GetSHA() != head || commit.GetTree().GetSHA() == "" {
 		return "", nil, scopeUnavailable()
 	}
 	tree, _, err := client.Git.GetTree(ctx, owner, repo, commit.GetTree().GetSHA(), false)
-	if err != nil || tree.GetSHA() != commit.GetTree().GetSHA() || tree.Truncated == nil || tree.Entries == nil {
+	if err != nil {
+		return "", nil, scopeReadError(err)
+	}
+	if tree.GetSHA() != commit.GetTree().GetSHA() || tree.Truncated == nil || tree.Entries == nil {
 		return "", nil, scopeUnavailable()
 	}
 	if tree.GetTruncated() || len(tree.Entries) > 4096 {
@@ -107,7 +123,10 @@ func planContextBlob(ctx context.Context, client *github.Client, owner, repo str
 		return nil, scopeBudget()
 	}
 	blob, _, err := client.Git.GetBlob(ctx, owner, repo, entry.GetSHA())
-	if err != nil || blob.GetEncoding() != "base64" || blob.Content == nil || blob.GetSHA() != entry.GetSHA() || blob.Size == nil || blob.GetSize() != entry.GetSize() {
+	if err != nil {
+		return nil, scopeReadError(err)
+	}
+	if blob.GetEncoding() != "base64" || blob.Content == nil || blob.GetSHA() != entry.GetSHA() || blob.Size == nil || blob.GetSize() != entry.GetSize() {
 		return nil, scopeUnavailable()
 	}
 	data, err := base64.StdEncoding.DecodeString(blob.GetContent())
@@ -136,7 +155,10 @@ func planContextFiles(ctx context.Context, client *github.Client, owner, repo st
 	paths := make([]string, 0, pr.GetChangedFiles())
 	for page := 1; ; page++ {
 		files, response, err := client.PullRequests.ListFiles(ctx, owner, repo, pr.GetNumber(), &github.ListOptions{PerPage: 100, Page: page})
-		if err != nil || response == nil || files == nil || len(files) > 100 || len(seen)+len(files) > pr.GetChangedFiles() {
+		if err != nil {
+			return nil, scopeReadError(err)
+		}
+		if response == nil || files == nil || len(files) > 100 || len(seen)+len(files) > pr.GetChangedFiles() {
 			return nil, scopeUnavailable()
 		}
 		for _, file := range files {
