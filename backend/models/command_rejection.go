@@ -3,6 +3,7 @@ package models
 import (
 	"time"
 
+	"github.com/diggerhq/digger/libs/locking"
 	"gorm.io/gorm"
 )
 
@@ -79,7 +80,7 @@ func (db *Database) RejectLockedPlan(orgID uint, receipt CommandRejection) (bool
 		receipt.CommitSHA, receipt.AppID, receipt.InstallationID, receipt.Project, receipt.LockHolderPR, receipt.ProposedJobCount,
 		receipt.SourceCreatedAt, GithubAppInstallActive, GithubAppInstallationLinkActive, receipt.AppID, receipt.InstallationID,
 		orgID, receipt.RepoFullName, receipt.SourceCreatedAt, receipt.RepositoryID, receipt.SourceCommentID,
-		receipt.RepoFullName+"#"+receipt.Project, orgID, receipt.LockHolderPR)
+		locking.ProjectLockResource(receipt.RepoFullName, receipt.Project), orgID, receipt.LockHolderPR)
 	return result.RowsAffected == 1, result.Error
 }
 
