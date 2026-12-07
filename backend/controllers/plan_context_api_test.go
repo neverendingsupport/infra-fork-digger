@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -14,6 +13,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,12 +38,21 @@ const (
 	planContextAPITestSecret             = "plan-context-api-test-secret"
 	planContextAPITestToken              = "installation-token"
 	planContextAPITestRevision           = "fixture-revision"
+	planContextAPITestObservedAt         = "2026-12-06T00:00:00Z"
+	planContextAPITestOrgID              = 7
+	planContextAPITestRepoID             = 42
+	planContextAPITestRowID              = 321
+	planContextAPITestOwnerPR            = 77
+	planContextAPITestDisjointHead       = "4444444444444444444444444444444444444444"
+	planContextAPITestOwnerHead          = "3333333333333333333333333333333333333333"
 	planContextAPITestConfig             = `pr_locks: true
 projects:
 - name: alpha
   dir: alpha
 - name: beta
   dir: beta
+- name: gamma
+  dir: gamma
 `
 )
 
@@ -69,6 +79,8 @@ type planContextAPITestGitHub struct {
 	key               *rsa.PrivateKey
 	config            string
 	files             []*github.CommitFile
+	prNumber          int
+	head              string
 	uninstalledPublic bool
 	installedPublic   bool
 	installationApp   int64
@@ -93,7 +105,13 @@ func (s *planContextAPITestGitHub) authorizeApp(req *http.Request) error {
 
 func (s *planContextAPITestGitHub) start(t *testing.T) utils.GithubClientProvider {
 	t.Helper()
-	configTransport := scopeTestTransport(t, planContextAPITestHead, s.config, s.files,
+	prNumber, head := 2, planContextAPITestHead
+	if s.prNumber != 0 {
+		prNumber = s.prNumber
+		head = s.head
+	}
+	prPath := fmt.Sprintf("/repos/owner/repo/pulls/%d", prNumber)
+	configTransport := scopeTestTransport(t, head, s.config, s.files,
 		func(req *http.Request) (*http.Response, error) {
 			return nil, fmt.Errorf("unexpected GitHub call %s %s", req.Method, req.URL)
 		})
@@ -148,8 +166,9 @@ func (s *planContextAPITestGitHub) start(t *testing.T) utils.GithubClientProvide
 			resp, err = scopeTestResponse(req, http.StatusCreated, gin.H{
 				"token": planContextAPITestToken, "expires_at": time.Now().Add(time.Hour).UTC(),
 			})
-		case "GET /repos/owner/repo", "GET /repos/owner/repo/pulls/2":
-			repo, pr := scopeTestPR(planContextAPITestHead)
+		case "GET /repos/owner/repo", "GET " + prPath:
+			repo, pr := scopeTestPR(head)
+			pr.Number = github.Int(prNumber)
 			repo.Owner.ID = github.Int64(planContextAPITestAccount)
 			repo.Private = github.Bool(!s.uninstalledPublic && !s.installedPublic)
 			pr.ChangedFiles = github.Int(len(s.files))
@@ -165,8 +184,9 @@ func (s *planContextAPITestGitHub) start(t *testing.T) utils.GithubClientProvide
 					Labels []*github.Label `json:"labels"`
 				}{pr, pr.Labels})
 			}
-		case "GET /repos/owner/repo/pulls/2/files",
-			"GET /repos/owner/repo/git/commits/:sha",
+		case "GET " + prPath + "/files":
+			resp, err = scopeTestResponse(req, http.StatusOK, s.files)
+		case "GET /repos/owner/repo/git/commits/:sha",
 			"GET /repos/owner/repo/git/trees/:sha",
 			"GET /repos/owner/repo/git/blobs/:sha":
 			resp, err = configTransport(req)
@@ -252,6 +272,30 @@ func planContextAPITestError(t *testing.T, response *httptest.ResponseRecorder, 
 	}
 }
 
+func planContextAPITestAssertFixture(t *testing.T, w *httptest.ResponseRecorder, before time.Time, filename string) {
+	t.Helper()
+	planContextAPITestError(t, w, http.StatusOK, "")
+	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
+	require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"))
+
+	var actual map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &actual))
+	var observedAt time.Time
+	require.NoError(t, json.Unmarshal(actual["observed_at"], &observedAt))
+	require.False(t, observedAt.Before(before))
+	require.False(t, observedAt.After(time.Now().UTC()))
+	require.Equal(t, time.UTC, observedAt.Location())
+	// The endpoint samples the live clock. The fixture freezes this one value
+	// after checking that the endpoint returned a current UTC observation.
+	actual["observed_at"] = json.RawMessage(strconv.Quote(planContextAPITestObservedAt))
+	normalized, err := json.Marshal(actual)
+	require.NoError(t, err)
+
+	expected, err := os.ReadFile(filepath.Join("testdata", "plan-context", "v1", filename))
+	require.NoError(t, err)
+	require.JSONEq(t, string(expected), string(normalized))
+}
+
 func planContextAPITestState(t *testing.T, db *models.Database) map[string]string {
 	t.Helper()
 	state := make(map[string]string)
@@ -278,6 +322,7 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 	t.Setenv("DIGGER_GENERATION_ENABLED", "0")
 
 	org := models.Organisation{Name: "plan-context-api", ExternalId: "fixture-org", ExternalSource: "fixture"}
+	org.ID = planContextAPITestOrgID
 	foreign := models.Organisation{Name: "foreign", ExternalId: "foreign-org", ExternalSource: "fixture"}
 	require.NoError(t, db.GormDB.Create(&org).Error)
 	require.NoError(t, db.GormDB.Create(&foreign).Error)
@@ -285,24 +330,26 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 		Name: "repo", RepoFullName: "owner/repo", OrganisationID: org.ID,
 		GithubAppId: planContextAPITestApp, GithubAppInstallationId: planContextAPITestInstallation,
 	}
+	repo.ID = planContextAPITestRepoID
 	require.NoError(t, db.GormDB.Create(&repo).Error)
 	link, err := db.CreateGithubInstallationLink(&org, planContextAPITestInstallation)
 	require.NoError(t, err)
 	_, err = db.CreateGithubAppInstallation(planContextAPITestInstallation, planContextAPITestApp, "owner", int(planContextAPITestAccount), repo.RepoFullName)
 	require.NoError(t, err)
 
-	createLock := func(project string, owner int, orgID uint) models.DiggerLock {
+	createLock := func(project string, owner int, orgID, rowID uint) models.DiggerLock {
 		t.Helper()
 		row := models.DiggerLock{Resource: repo.RepoFullName + "#" + project, LockId: owner, OrganisationID: orgID}
+		row.ID = rowID
 		require.NoError(t, db.GormDB.Create(&row).Error)
 		return row
 	}
-	active := createLock("alpha", 77, org.ID)
-	deleted := createLock("alpha", 99, org.ID)
+	active := createLock("alpha", planContextAPITestOwnerPR, org.ID, planContextAPITestRowID)
+	deleted := createLock("alpha", 99, org.ID, 0)
 	require.NoError(t, db.GormDB.Delete(&deleted).Error)
-	createLock("beta", 101, org.ID)
-	createLock("beta", 102, org.ID)
-	createLock("retired", 123456, foreign.ID)
+	createLock("beta", 101, org.ID, 0)
+	createLock("beta", 102, org.ID, 0)
+	createLock("retired", 123456, foreign.ID, 0)
 	state := planContextAPITestState(t, db)
 
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -343,41 +390,56 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 		require.Equal(t, append(planContextAPITestInitialCalls, planContextAPITestTrailingCalls...), f.github.requests())
 	})
 
-	t.Run("exact lock rows and independent extra coverage", func(t *testing.T) {
-		f := setup(t, &planContextAPITestGitHub{})
-		query := planContextAPITestQuery()
-		query["extra_project"] = []string{"retired", "alpha", "vacant", "retired"}
-		before := time.Now().UTC()
-		w := f.request(http.MethodGet, "2", query.Encode(), nil)
-		planContextAPITestError(t, w, http.StatusOK, "")
-		require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
-		require.Equal(t, "application/json; charset=utf-8", w.Header().Get("Content-Type"))
-		var body planContextResponse
-		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-		require.False(t, body.ObservedAt.Before(before))
-		require.False(t, body.ObservedAt.After(time.Now().UTC()))
-		require.Regexp(t, "^[0-9a-f]{64}$", body.Inputs.Fingerprint)
-		require.Equal(t, fmt.Sprintf("%x", sha256.Sum256([]byte(planContextAPITestConfig))), body.Inputs.ConfigDigest)
-		require.Regexp(t, "^"+planContextAPITestHead+`:digger\.yml@[0-9a-f]{40}$`, body.Inputs.ConfigIdentity)
+	for _, tc := range []struct {
+		fixture string
+		pr      int
+		head    string
+		files   []string
+		extra   []string
+	}{
+		{
+			fixture: "exact-coverage.json", pr: 2, head: planContextAPITestHead,
+			files: []string{"alpha/main.tf", "beta/main.tf"},
+			extra: []string{"retired", "alpha", "vacant", "retired"},
+		},
+		{
+			fixture: "overlap-a.json", pr: 2, head: planContextAPITestHead,
+			files: []string{"alpha/main.tf"},
+		},
+		{
+			fixture: "disjoint-a.json", pr: 2, head: planContextAPITestDisjointHead,
+			files: []string{"gamma/main.tf"},
+		},
+		{
+			fixture: "held-b.json", pr: planContextAPITestOwnerPR, head: planContextAPITestOwnerHead,
+			files: []string{"alpha/main.tf"},
+		},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			githubFixture := &planContextAPITestGitHub{prNumber: tc.pr, head: tc.head}
+			for _, file := range tc.files {
+				githubFixture.files = append(githubFixture.files, &github.CommitFile{
+					Filename: github.String(file), Status: github.String("modified"),
+				})
+			}
+			f := setup(t, githubFixture)
+			query := planContextAPITestQuery()
+			query.Set("expected_head_sha", tc.head)
+			for _, project := range tc.extra {
+				query.Add("extra_project", project)
+			}
+			pr := strconv.Itoa(tc.pr)
+			before := time.Now().UTC()
+			w := f.request(http.MethodGet, pr, query.Encode(), nil)
+			planContextAPITestAssertFixture(t, w, before, tc.fixture)
 
-		want := fmt.Sprintf(`{
-			"version":1,"provider_revision":%q,"observed_at":%q,
-			"repository":{"digger_repo_id":%d,"github_repository_id":10,"full_name":"owner/repo","organisation_id":%d,"app_id":17,"installation_id":29,"default_branch":"main"},
-			"pull_request":{"number":2,"head_sha":%q,"base_sha":%q,"base_ref":"main"},
-			"inputs":{"trigger":"comment_plan","project_selector":null,"fingerprint":%q,"config_identity":%q,"config_digest":%q,"trigger_applicable":true},
-			"plan_scope":{"complete":true,"meaning":"project_lock_candidates","projects":[{"name":"alpha","resource":"owner/repo#alpha"},{"name":"beta","resource":"owner/repo#beta"}]},
-			"pr_locking":{"enabled":true,"backend":"backend_db"},
-			"locks":{"complete":true,"resources":[
-				{"project":"alpha","resource":"owner/repo#alpha","state":"held","owners":[{"row_id":%d,"pr_number":77}]},
-				{"project":"beta","resource":"owner/repo#beta","state":"ambiguous","reason":"duplicate_live_rows","owners":[]},
-				{"project":"retired","resource":"owner/repo#retired","state":"unknown","reason":"foreign_organisation","owners":[]},
-				{"project":"vacant","resource":"owner/repo#vacant","state":"unlocked","owners":[]}
-			]}
-		}`, planContextAPITestRevision, body.ObservedAt.Format(time.RFC3339Nano), repo.ID, org.ID, planContextAPITestHead, staleSha,
-			body.Inputs.Fingerprint, body.Inputs.ConfigIdentity, body.Inputs.ConfigDigest, active.ID)
-		require.JSONEq(t, want, w.Body.String())
-		require.Equal(t, append(planContextAPITestInitialCalls, planContextAPITestTrailingCalls...), f.github.requests())
-	})
+			var calls []string
+			for _, call := range append(planContextAPITestInitialCalls, planContextAPITestTrailingCalls...) {
+				calls = append(calls, strings.Replace(call, "/pulls/2", "/pulls/"+pr, 1))
+			}
+			require.Equal(t, calls, f.github.requests())
+		})
+	}
 
 	t.Run("selector with disabled locking still reports stored rows", func(t *testing.T) {
 		f := setup(t, &planContextAPITestGitHub{config: strings.Replace(planContextAPITestConfig, "true", "false", 1)})
@@ -393,7 +455,7 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 		require.Equal(t, "backend_db", body.Locking.Backend)
 		require.Equal(t, []planContextProject{{Name: "alpha", Resource: "owner/repo#alpha"}}, body.PlanScope.Projects)
 		require.Equal(t, []models.PlanContextLock{{Project: "alpha", Resource: "owner/repo#alpha", State: "held",
-			Owners: []models.PlanContextLockOwner{{RowID: active.ID, PRNumber: 77}}}}, body.Locks.Resources)
+			Owners: []models.PlanContextLockOwner{{RowID: active.ID, PRNumber: planContextAPITestOwnerPR}}}}, body.Locks.Resources)
 	})
 
 	for _, count := range []int{512, 513} {
