@@ -24,12 +24,27 @@ const RepositoryLockTimeout = time.Minute
 // per-repository lock, so two PRs can't each take part of the same set.
 // Report a failure with LockFailureComment.
 func PerformPRLockingAction(config *digger_config.DiggerConfig, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand) error {
-	if !config.PrLocks {
-		return nil
-	}
+	return PerformPRLockingActionWithCheck(config, orgId, ciService, repoFullName, prNumber, projects, command, nil)
+}
+
+// PerformPRLockingActionWithCheck runs the final admission check after the
+// repository lock is acquired. Without project locking it still checks the
+// source before allowing the caller to produce provider effects.
+func PerformPRLockingActionWithCheck(config *digger_config.DiggerConfig, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand, check func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), RepositoryLockTimeout)
 	defer cancel()
+	if !config.PrLocks {
+		if check == nil {
+			return nil
+		}
+		return check(ctx)
+	}
 	return models.DB.WithRepositoryPRLocks(ctx, repoFullName, RepositoryLockTimeout, func(tx *models.Database) error {
+		if check != nil {
+			if err := check(ctx); err != nil {
+				return err
+			}
+		}
 		return PerformProjectLocks(tx, orgId, ciService, repoFullName, prNumber, projects, command)
 	})
 }

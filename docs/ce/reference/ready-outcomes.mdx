@@ -1,0 +1,62 @@
+---
+title: "Automatic Ready plan outcomes"
+description: "Read the disposition of one automatic GitHub Ready plan and the evidence retained for that request."
+---
+
+Use this GET after GitHub sends `pull_request.ready_for_review`. Give Digger's repository ID, the PR number, the numeric Ready event ID from GitHub's issue timeline, the original signed event's head SHA, and Digger's App installation ID. A plan started by a comment or a push has its own source.
+
+```http
+GET /api/repos/42/pulls/123/ready-outcomes/38487946077?head_sha=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&installation_id=456
+Authorization: Bearer <internal-secret>
+DIGGER_ORG_ID: <external-organisation-id>
+DIGGER_ORG_SOURCE: <external-organisation-source>
+DIGGER_USER_ID: <reader-id>
+```
+
+Enable the internal API with `DIGGER_ENABLE_API_ENDPOINTS=true`. The shared `DIGGER_INTERNAL_SECRET` credential can also access other internal operations. Digger resolves the repository against the authenticated organisation and active App installation. The response includes its schema version, backend revision, protocol mode and repository coordinates. Only `prospective` mode includes a top-level `cutover_at`. Reads never send a plan or alter a lock.
+
+## Interpret the result
+
+| State | Meaning |
+| --- | --- |
+| `rejected_lock` | Digger fenced this Ready occurrence before starting work. The repository lock transaction rolled back before any jobs or checks were created. The record gives the original head, base, configuration digest, affected projects, rejected project and then-owner. `terminal_without_dispatch` is true when the API can also return the complete project scope. Recheck current locks separately before any new plan. |
+| `pending` | The occurrence owns a permanent reservation. An interruption can leave a lock, a check, or a batch with some or all of its jobs missing. Digger links the batch to the occurrence in the transaction that creates it. The response includes that batch and any saved jobs. Inspect the existing work before taking action. |
+| `batch_recorded` | The attempt has an attributed batch and observed jobs. A recorded batch may still be able to dispatch. Apply the ordinary checks for jobs, workflows and locks. |
+| `unrecorded`, `occurrence_unverified` | Digger has no trustworthy outcome for those coordinates. Confirm the timeline event, original head, and installation. No settlement follows from this response. |
+| `historical_unsupported` | The Ready event predates capture. Prospective capture was disabled for this Ready, or the source did not meet the historical conditions. A historical report or an empty jobs list cannot reconstruct its outcome. |
+| `historical_closed_head_fenced` | An authenticated GitHub read found a merged PR whose closed head differs from the requested old head. The Ready event, merge and close precede the independently attested eligibility limit. After independently verifying that attestation, the consumer can account for future redeliveries of the original signed old-head event. Read the separate historical work observations before making further decisions. |
+
+Digger correlates a fresh signed Ready webhook's actor and PR update timestamp with one Ready event from the complete GitHub timeline. Both Apps can read that event ID. Their delivery GUIDs are independent. If more than one Ready matches the timestamp or GitHub cannot establish the event, Digger cannot attribute the delivery and starts no plan through this path. The error log names the delivery for inspection. If an event is still becoming visible, redeliver it after GitHub reports its timeline entry. Digger checks that the occurrence remains current while holding the repository lock, before taking project locks. It checks again before requesting a workflow. A delayed event from a superseded draft and Ready cycle cannot plan the newer cycle, even on the same head.
+
+The saved configuration describes the original calculation, including its commit and sorted project names. The outcome read limit leaves the existing plan limit and `digger:force` behavior in place. When a scope exceeds the read bounds, the response omits project names and sets `scope_complete` to false. An observation of current lock holders or a successful later plan on the same commit cannot replace the result of the original event. For current lock ownership, use [the plan-context endpoint](plan-context).
+
+## Qualify a historical closed PR
+
+Keep the caller's original signed Ready head. GitHub's historical Ready timeline entry identifies the actor and occurrence, and usually omits the head. The historical result describes future deliveries whose signed head is the old head you supplied. It leaves `terminal_without_dispatch` false and `prior_execution` unknown.
+
+After independently verifying the HTTP and background drain of every older writer for the repository and App installation, save the immutable operator record. During a rolling replacement, bound eligible PR closures before the first replacement process could admit work. Record that time as `closed_before` and record the actual last incompatible writer drain as `drained_at`. Use UTC whole seconds. `closed_before` may equal `drained_at` for a stopped handoff. Set `DIGGER_READY_HISTORICAL_DRAIN` to one JSON object that binds both times, the repository and installation, the preceding writer revision, and the SHA-256 of that record.
+
+```json
+{
+  "full_name": "example/infra-terraform",
+  "github_repository_id": 100,
+  "app_id": 200,
+  "installation_id": 300,
+  "writer_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "closed_before": "2026-12-08T15:50:00Z",
+  "drained_at": "2026-12-08T16:00:00Z",
+  "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+The backend records the attestation before serving requests. It persists across restart and a conflicting configuration fails startup. Consumers must verify the digest, `historical.closed_before`, and `historical.drained_at` against their independent operations evidence. An existing attestation without a verified close boundary blocks migration so it cannot silently qualify for the new reader. A new replica, a workflow list, or an empty log search cannot substitute for draining the older writers.
+
+Leave `DIGGER_READY_OUTCOME_CUTOVER` unset for historical-only operation. Ready events at or after `closed_before` follow the existing writer path. For older events in the attested repository and installation, Digger reads the current PR before any reporting or locking. Open PRs and PRs closed at or after `closed_before` follow the existing path. A PR merged and closed on a different head strictly before `closed_before` fences that old Ready. A failed old-source read stops before effects and may require redelivery once GitHub recovers. The historical GET can settle only a verified Ready that precedes that earlier merge, on the caller's original signed head.
+
+The endpoint lists observed batches and jobs from the same PR and installation. It includes zero-job and deleted batches, batch command and status, and the saved job status, deletion flag, dispatch claim and workflow identifiers when available. Confirm any reported workflow against GitHub before treating it as terminal. A batch with an empty commit SHA remains unattributed. A batch on the merged head has a separate revision. The response also includes active physical lock rows owned by the PR in the current repository and organisation. Those rows carry repository and project names, and have no head attribution. An exceeded inventory bound or another installation's batch makes the inventory incomplete. An empty observation does not rule out an old check, an already accepted workflow or an earlier removed row. Neither inventory nor redelivery fencing releases any stored work.
+
+## Activate and roll back
+
+Set `DIGGER_READY_OUTCOME_CUTOVER` to a UTC RFC 3339 timestamp when enabling the protocol after draining the preceding writer fleet. Every ingress instance must use the same cutoff. Digger skips signed Ready deliveries whose original timestamp precedes it. For fresh events, Digger commits the unique occurrence claim before reporting, locking, or creating jobs. Restarts and concurrent deliveries leave the original claim in place.
+
+Before prospective activation, Ready events retain the existing behavior except for the attested closed-head fence described above. A source that does not qualify for a historical receipt returns `historical_unsupported`. The first activated Ready writer records the cutoff in PostgreSQL. A restart reuses that boundary even if its environment no longer supplies it. During rollback, fence Ready deliveries before restarting an older writer whose code does not honor the new claim table. The older writer still checks the live head before locking. Qualify that stale-head check for a closed, rebased PR separately from same-head redelivery. Preserve the outcome, cutover, and historical attestation tables during rollback. Resume Ready ingestion only through a writer that honors the active protocol and its claims.

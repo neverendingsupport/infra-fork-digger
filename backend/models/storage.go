@@ -1,6 +1,7 @@
 package models
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -933,7 +934,7 @@ func (db *Database) GetDiggerBatchFromId(diggerBatchId string) (*DiggerBatch, er
 	return batch, nil
 }
 
-func (db *Database) CreateDiggerBatch(vcsType DiggerVCSType, githubInstallationId int64, repoOwner string, repoName string, repoFullname string, PRNumber int, diggerConfig string, branchName string, batchType scheduler.DiggerCommand, commentId *int64, gitlabProjectId int, aiSummaryCommentId string, reportTerraformOutputs bool, coverAllImpactedProjects bool, VCSConnectionId *uint, commitSha string, checkRunId *string, checkRunUrl *string) (*DiggerBatch, error) {
+func (db *Database) CreateDiggerBatch(vcsType DiggerVCSType, githubInstallationId int64, repoOwner string, repoName string, repoFullname string, PRNumber int, diggerConfig string, branchName string, batchType scheduler.DiggerCommand, commentId *int64, gitlabProjectId int, aiSummaryCommentId string, reportTerraformOutputs bool, coverAllImpactedProjects bool, VCSConnectionId *uint, commitSha string, checkRunId *string, checkRunUrl *string, ready ...*ReadyPlanAttempt) (*DiggerBatch, error) {
 	uid := uuid.New()
 	diggerBatchId := uniuri.NewLen(7)
 	batch := &DiggerBatch{
@@ -959,9 +960,17 @@ func (db *Database) CreateDiggerBatch(vcsType DiggerVCSType, githubInstallationI
 		ReportTerraformOutputs:   reportTerraformOutputs,
 		CoverAllImpactedProjects: coverAllImpactedProjects,
 	}
-	result := db.GormDB.Save(batch)
-	if result.Error != nil {
-		return nil, result.Error
+	if len(ready) == 0 || ready[0] == nil {
+		if err := db.GormDB.Save(batch).Error; err != nil {
+			return nil, err
+		}
+	} else if err := db.GormDB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(batch).Error; err != nil {
+			return err
+		}
+		return (&Database{GormDB: tx}).attachReadyPlanBatch(context.Background(), ready[0], batch.ID)
+	}); err != nil {
+		return nil, err
 	}
 
 	slog.Info("digger batch created successfully",

@@ -43,7 +43,7 @@ func GetJobsForRepoApi(c *gin.Context) {
 		c.String(http.StatusInternalServerError, "Unknown error occurred while fetching jobs from database")
 		return
 	}
-	if c.Request.URL.Query().Has("source_comment_id") || c.Request.URL.Query().Has("command_rejection_version") || c.Request.URL.Query().Has("command_retirement_version") {
+	if c.Request.URL.Query().Has("source_comment_id") || c.Request.URL.Query().Has("command_rejection_version") || c.Request.URL.Query().Has("command_retirement_version") || c.Request.URL.Query().Has("protected_workflow_version") {
 		getCommandProvenance(c, org.ID, repo)
 		return
 	}

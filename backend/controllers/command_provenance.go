@@ -32,6 +32,14 @@ func getCommandProvenance(c *gin.Context, orgID uint, repo *models.Repo) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "command_retirement_version must be 1"})
 		return
 	}
+	protectedVersions, includeProtected := query["protected_workflow_version"]
+	if includeProtected {
+		c.Header("Cache-Control", "no-store")
+		if len(protectedVersions) != 1 || protectedVersions[0] != "1" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "protected_workflow_version must be 1"})
+			return
+		}
+	}
 	if len(query["source_comment_id"]) != 1 || len(query["pr_number"]) != 1 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "one source_comment_id and pr_number are required"})
 		return
@@ -43,7 +51,9 @@ func getCommandProvenance(c *gin.Context, orgID uint, repo *models.Repo) {
 		return
 	}
 	rejectionVersion, _ := strconv.Atoi(query.Get("command_rejection_version"))
-	provenance, receipt, retirement, err := models.DB.GetPlanSourceEvidence(orgID, repo, int(pr), commentID, rejectionVersion, includeRetirement)
+	provenance, receipt, retirement, err := models.DB.GetCommandEvidenceWithOptions(orgID, repo, int(pr), commentID, models.CommandEvidenceOptions{
+		RejectionVersion: rejectionVersion, IncludeRetirement: includeRetirement, IncludeProtectedWorkflow: includeProtected,
+	})
 	if errors.Is(err, models.ErrProvenanceTooLarge) {
 		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "command execution history exceeds the evidence limit"})
 		return

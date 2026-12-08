@@ -18,8 +18,18 @@ type GithubActionCi struct {
 
 func (g GithubActionCi) TriggerWorkflow(spec spec.Spec, runName string, vcsToken string) error {
 	slog.Info("TriggerGithubWorkflow", "repoOwner", spec.VCS.RepoOwner, "repoName", spec.VCS.RepoName, "commentId", spec.CommentId)
+	blob, err := sandboxWorkflowBlob(spec)
+	if err != nil {
+		return err
+	}
+	if blob != "" {
+		return g.triggerSandboxWorkflow(context.Background(), spec, runName, blob)
+	}
 	client := g.Client
 	specBytes, err := json.Marshal(spec)
+	if err != nil {
+		return err
+	}
 
 	inputs := orchestrator_scheduler.WorkflowInput{
 		Spec:    string(specBytes),

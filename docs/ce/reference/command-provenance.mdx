@@ -268,6 +268,30 @@ WHERE batch_id = :'batch_id' AND digger_job_id = :'job_id';
 
 A non-null `workflow_dispatch_started_at` means the backend consumed permission to send, even if the last status says `created`. It does not prove GitHub accepted the request. Correlate the job ID with the backend's `Workflow dispatch response unavailable; retaining claim` log and GitHub Actions. A null value on a legacy job does not prove it was never sent. This lookup does not reset the claim.
 
+### Protected sandbox dispatch
+
+On the isolated sandbox backend, set `DIGGER_SANDBOX_PROTECTED_WORKFLOW_BLOB` to the reviewed Git blob SHA of `.github/workflows/protected-sandbox.yml`. This applies to `neverendingsupport/infra-digger-sandbox` under Digger App installation `171074811`. The dispatcher treats either canary project name, either canary project directory, or a branch under `test/pgqueuer-canary/` as a canary request. That request must match the reviewed pin, installation, branch, project directory and one allowed comment command. The backend verifies the repository ID, protected `main` and workflow blob before it sends. The other sandbox projects continue to use `digger_workflow.yml`.
+
+Digger stores the protected workflow commit, the reviewed blob and a digest of the exact job input before sending. GitHub's 2026-03-10 API returns the run ID, which Digger stores on the same job. The protected workflow checks that binding with its own job token before it verifies the PR head and fixture tree. The run loads the workflow from `main`. The Digger job still plans or applies the separate immutable PR commit. [GitHub workflow dispatch API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+
+The first attempt of the recorded run is eligible to request sandbox credentials. If dispatch succeeds but the response is lost, the binding stays pending and the workflow cannot proceed. The dispatch claim still prevents a second send. Add `protected_workflow_version=1` to the authenticated provenance lookup. Each eligible job in a complete sealed manifest has a `protected_workflow` object. Ordinary jobs and requests without the opt-in omit it.
+
+```http
+GET /api/repos/42/jobs?pr_number=123&source_comment_id=456&protected_workflow_version=1
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version`, `state` | Version `1`. A state of `bound` means Digger recorded GitHub's dispatch response. A state of `pending` means there is no verified run ID. |
+| `repository_id`, `repo_full_name`, `app_id`, `installation_id` | The sandbox repository and active Digger App installation. Match these to the request and the enclosing command origin. |
+| `workflow_path`, `workflow_ref`, `workflow_commit`, `workflow_blob` | The dedicated workflow's path and protected branch ref, its commit at dispatch, and the reviewed Git blob stored for that send. |
+| `run_id`, `run_attempt` | The dispatcher-returned run and attempt `1`. Both are zero while pending. |
+| `spec_sha256` | SHA-256 of the exact serialized spec sent to Actions. The response contains neither the spec nor the job token. |
+
+The enclosing job and manifest bind the project, original comment and PR commit. Require a bound receipt, match it to the job's accepted callback attempt, and verify that attempt and the workflow blob independently on GitHub. If the receipt is missing, pending, or conflicts with the callback, the read cannot qualify protected execution.
+
+The older sender loads the configuration at the PR head and can dispatch from that PR ref. Keep it out of the sandbox's canary delivery path before enrolling the fixture projects. The canary gate applies to Digger's supported job dispatch paths and does not change how ordinary sandbox jobs choose a PR ref.
+
 ## Failed prerequisites
 
 When a prerequisite fails, the backend retires its descendants that have positive evidence of never dispatching. It uses the batch's persisted dependency edges, including chains through an intermediate job that is already running. It does not load a newer PR configuration or borrow the outcome of a later command.
