@@ -179,7 +179,7 @@ const readyPlanJobColumns = `batch_id, digger_job_id, project_name, status, dele
 // No job state here proves that a workflow is no longer dispatchable.
 func (db *Database) ReadyPlanJobs(ctx context.Context, batchID uuid.UUID) ([]ReadyPlanJob, error) {
 	jobs := make([]ReadyPlanJob, 0)
-	err := db.GormDB.WithContext(ctx).Model(&DiggerJob{}).
+	err := db.GormDB.WithContext(ctx).Unscoped().Model(&DiggerJob{}).
 		Select(readyPlanJobColumns).Where("batch_id = ?", batchID).
 		Order("digger_job_id").Limit(MaxPlanContextLockResources + 1).Scan(&jobs).Error
 	if err != nil {

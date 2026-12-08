@@ -354,6 +354,21 @@ func TestRegisteredReadyKeepsItsPartialBatchAcrossRedelivery(t *testing.T) {
 	require.Equal(t, pending, p.read(t, 101, p.org.ExternalId, head, http.StatusOK))
 	require.Equal(t, 2, jobs)
 	require.Empty(t, p.ci.requested)
+
+	var before models.DiggerJob
+	require.NoError(t, p.db.GormDB.Where("batch_id = ?", batch.ID.String()).Take(&before).Error)
+	checkID := "147008217587"
+	require.NoError(t, p.db.GormDB.Model(&before).Updates(map[string]any{
+		"check_run_id": checkID, "workflow_run_id": int64(47927988604), "workflow_run_attempt": int64(1),
+	}).Error)
+	require.NoError(t, p.db.GormDB.Delete(&before).Error)
+	retained := p.read(t, 101, p.org.ExternalId, head, http.StatusOK)
+	require.Equal(t, true, retained["jobs_complete"])
+	require.Contains(t, retained["jobs"], map[string]any{
+		"batch_id": batch.ID.String(), "job_id": before.DiggerJobID, "project": before.ProjectName,
+		"status": float64(before.Status), "deleted": true, "workflow_run_id": float64(47927988604),
+		"workflow_run_attempt": float64(1), "project_check_id": float64(147008217587),
+	})
 }
 
 func readyTimelineWithNewCycle(oldAt, newAt time.Time) string {
