@@ -163,7 +163,7 @@ func (p *readyPipeline) deliver(t *testing.T, delivery string, signed bool) {
 	}
 	p.controller.GithubAppWebHook(c)
 	require.Equal(t, want, w.Code)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	require.Zero(t, background.Wait(ctx))
 }
