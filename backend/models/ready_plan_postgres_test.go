@@ -1,0 +1,109 @@
+package models
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/diggerhq/digger/libs/locking"
+	"github.com/diggerhq/digger/libs/scheduler"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+)
+
+func TestReadyPlanPermanentClaimAndTerminalReceiptPostgres(t *testing.T) {
+	db := commandOriginPostgresDB(t, true)
+	_, repo, binding := createPlanContextRepo(t, db, "ready-outcome", 12)
+	source := ReadyPlanAttempt{
+		RepositoryID: 540, ReadyEventID: 55, PRID: 440, PRNumber: 2, SenderID: 4,
+		OrganisationID: binding.OrganisationID, RepoID: repo.ID, RepoFullName: repo.RepoFullName,
+		AppID: binding.AppID, InstallationID: binding.InstallationID,
+		ReadyAt: time.Now().UTC(), HeadSHA: strings.Repeat("a", 40),
+		BaseSHA: strings.Repeat("b", 40), BaseRef: "main",
+	}
+	type answer struct {
+		attempt ReadyPlanAttempt
+		claimed bool
+		err     error
+	}
+	answers := make(chan answer, 8)
+	var ready sync.WaitGroup
+	for range cap(answers) {
+		ready.Go(func() {
+			attempt := source
+			attempt.DeliveryID = uuid.New()
+			claimed, err := db.ClaimReadyPlanAttempt(t.Context(), &attempt)
+			answers <- answer{attempt, claimed, err}
+		})
+	}
+	ready.Wait()
+	close(answers)
+	var owner ReadyPlanAttempt
+	for result := range answers {
+		require.NoError(t, result.err)
+		if result.claimed {
+			require.Equal(t, uuid.Nil, owner.DeliveryID)
+			owner = result.attempt
+		}
+	}
+	require.NotEqual(t, uuid.Nil, owner.DeliveryID)
+	pending, err := db.ReadReadyPlanAttempt(t.Context(), binding, 2, 55)
+	require.NoError(t, err)
+	require.Equal(t, ReadyPlanPending, pending.State)
+	projects := []string{"beta", "alpha"}
+	require.NoError(t, db.SetReadyPlanScope(t.Context(), &owner, owner.HeadSHA, strings.Repeat("d", 64), projects))
+	require.Equal(t, []string{"beta", "alpha"}, projects)
+	require.Error(t, db.RecordReadyPlanRejection(t.Context(), &owner, "outside-scope", 10))
+	require.NoError(t, db.RecordReadyPlanRejection(t.Context(), &owner, "beta", 10))
+	require.ErrorIs(t, db.RecordReadyPlanRejection(t.Context(), &owner, "alpha", 11), ErrReadyPlanAttemptChanged)
+	rejected, err := db.ReadReadyPlanAttempt(t.Context(), binding, 2, 55)
+	require.NoError(t, err)
+	require.Equal(t, ReadyPlanLockRejected, rejected.State)
+	require.Equal(t, []string{"alpha", "beta"}, rejected.Projects)
+	require.Equal(t, 10, *rejected.LockHolderPR)
+	require.Equal(t, "beta", *rejected.ConflictingProject)
+}
+
+func TestHistoricalReadyInventoryKeepsOldAndRebasedWorkPostgres(t *testing.T) {
+	db := commandOriginPostgresDB(t, true)
+	org, repo, binding := createPlanContextRepo(t, db, "legacy-ready", 15)
+	stale, closed := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	makeBatch := func(head string, installationID int64) *DiggerBatch {
+		batch := DiggerBatch{ID: uuid.New(), DiggerBatchID: uuid.NewString()[:12], VCS: DiggerVCSGithub,
+			RepoFullName: repo.RepoFullName, PrNumber: 3384, CommitSha: head, GithubInstallationId: installationID,
+			BatchType: scheduler.DiggerCommandPlan}
+		require.NoError(t, db.GormDB.Create(&batch).Error)
+		return &batch
+	}
+	unassigned := makeBatch("", binding.InstallationID)
+	require.NoError(t, db.GormDB.Delete(unassigned).Error)
+	makeBatch(stale, binding.InstallationID)
+	rebased := makeBatch(closed, binding.InstallationID)
+	makeBatch(stale, 99)
+	batchID := rebased.ID.String()
+	summary := DiggerJobSummary{}
+	require.NoError(t, db.GormDB.Create(&summary).Error)
+	job := DiggerJob{DiggerJobID: "rebased-project-job", BatchID: &batchID,
+		ProjectName: "github-access", DiggerJobSummaryID: summary.ID}
+	require.NoError(t, db.GormDB.Create(&job).Error)
+	require.NoError(t, db.GormDB.Delete(&job).Error)
+	resource := locking.ProjectLockResource(repo.RepoFullName, "github-access")
+	held, err := db.CreateDiggerLock(resource, 3384, org.ID)
+	require.NoError(t, err)
+	_, err = db.CreateDiggerLock(locking.ProjectLockResource(repo.RepoFullName, "unrelated"), 3100, org.ID)
+	require.NoError(t, err)
+
+	work, err := db.ReadHistoricalReadyWork(t.Context(), binding, 3384)
+	require.NoError(t, err)
+	require.True(t, work.WithinInventoryLimits)
+	require.True(t, work.OtherInstallationFound)
+	require.Len(t, work.Batches, 3, "zero-job, unassigned and rebased batches remain observable")
+	require.Contains(t, work.Batches, HistoricalReadyBatch{ID: unassigned.ID.String(), CommitSHA: "", Deleted: true})
+	require.Len(t, work.Jobs, 1, "a deleted job is retained for accounting")
+	require.Equal(t, batchID, work.Jobs[0].BatchID)
+	require.Equal(t, []HistoricalReadyLock{{ID: held.ID, Resource: resource}}, work.Locks)
+	var locked DiggerLock
+	require.NoError(t, db.GormDB.First(&locked, held.ID).Error)
+	require.Equal(t, 3384, locked.LockId)
+}

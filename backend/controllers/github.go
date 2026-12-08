@@ -128,15 +128,18 @@ func (d DiggerController) GithubAppWebHook(c *gin.Context) {
 
 	case *github.PullRequestEvent:
 		slog.Info("Processing PullRequestEvent",
-			"action", *event.Action,
-			"repo", *event.Repo.FullName,
-			"prNumber", *event.PullRequest.Number,
-			"prId", *event.PullRequest.ID,
+			"action", event.GetAction(),
+			"repo", event.GetRepo().GetFullName(),
+			"prNumber", event.GetPullRequest().GetNumber(),
+			"prId", event.GetPullRequest().GetID(),
 		)
 
 		// run it as a goroutine to avoid timeouts
+		delivery := github.DeliveryID(c.Request)
 		background.Go(c.Request.Context(), func(ctx context.Context) {
-			handlePullRequestEvent(gh, event, d.CiBackendProvider, appId64)
+			if err := d.receiveGitHubPullRequest(ctx, event, appId64, delivery); err != nil {
+				slog.Error("Pull request event not completed", "deliveryId", delivery, "error", err)
+			}
 		})
 
 	case *github.CheckRunEvent:
