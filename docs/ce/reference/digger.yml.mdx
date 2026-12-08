@@ -240,7 +240,7 @@ workflows:
 </ParamField>
 
 <ParamField path="dependency_configuration.mode" type="string" default="hard">
-  Dependency execution mode: `hard` executes dependency projects even if unchanged, `soft` skips them if unchanged.
+  Use `hard` to include all downstream dependants of a changed project, even if their own files are unchanged. Use `soft` to select projects by their own changes.
 </ParamField>
 
 ---
