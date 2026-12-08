@@ -19,14 +19,19 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// This historical queue command appended a correlation comment. It never
-// supplies authority for the receipt or the observed merged head.
+const markerUUID = `[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`
+
+// Infrabot appended these markers to the original comment. GitHub supplies
+// the observed merged head, which may have changed since the plan.
 var historicalRecoveryPlan = regexp.MustCompile(`^digger plan\n\n<!-- infrabot:digger-plan-recovery claim=` +
-	`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} blocker=[1-9][0-9]*` +
+	markerUUID + ` blocker=[1-9][0-9]*` +
 	` trigger-comment=[1-9][0-9]* head=[0-9a-f]{40} -->$`)
 
+var historicalBundlePlan = regexp.MustCompile(`^digger plan\n\n<!-- infrabot:bundle-plan:` +
+	markerUUID + `:[0-9a-f]{40}:` + markerUUID + ` -->$`)
+
 func historicalPlanBody(body string) bool {
-	return qualifiedPlan.MatchString(body) || historicalRecoveryPlan.MatchString(body)
+	return qualifiedPlan.MatchString(body) || historicalRecoveryPlan.MatchString(body) || historicalBundlePlan.MatchString(body)
 }
 
 type mergedPlanRequest struct {
