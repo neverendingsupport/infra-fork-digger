@@ -118,7 +118,7 @@ func TestReadyHistoricalDrainIsIndependentAndImmutablePostgres(t *testing.T) {
 	changed.SHA256 = strings.Repeat("e", 64)
 	require.Error(t, db.InstallReadyHistoricalDrain(t.Context(), changed))
 	require.Error(t, db.GormDB.Exec("DELETE FROM public.ready_historical_drains").Error)
-	cutover, err := db.ReadReadyPlanCutover(t.Context())
+	cutover, err := db.ReadyPlanCutover(t.Context())
 	require.NoError(t, err)
 	require.True(t, cutover.IsZero())
 }
