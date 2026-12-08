@@ -6,7 +6,9 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -84,7 +86,7 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	send := func(orgID, secret string) *httptest.ResponseRecorder {
 		encoded, err := json.Marshal(request)
 		require.NoError(t, err)
-		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/repos/%d/pulls/2/plan-comments/456/retire", repo.ID), bytes.NewReader(encoded))
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/repos/%06d/pulls/002/plan-comments/00456/retire", repo.ID), bytes.NewReader(encoded))
 		req.Header.Set("Authorization", "Bearer "+secret)
 		req.Header.Set("DIGGER_ORG_ID", orgID)
 		req.Header.Set("DIGGER_ORG_SOURCE", org.ExternalSource)
@@ -96,6 +98,28 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	t.Setenv("DIGGER_MERGED_PLAN_RETIREMENT_ENABLED", "false")
 	require.Equal(t, 503, send(org.ExternalId, "internal-test").Code)
 	t.Setenv("DIGGER_MERGED_PLAN_RETIREMENT_ENABLED", "true")
+	t.Run("logs validated identifiers on storage failure", func(t *testing.T) {
+		var output bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
+		t.Cleanup(func() { slog.SetDefault(previous) })
+		failed := db.GormDB.WithContext(t.Context())
+		failed.AddError(errors.New("fixture database diagnostic"))
+		models.DB = &models.Database{GormDB: failed}
+		t.Cleanup(func() { models.DB = db })
+
+		result := send(org.ExternalId, "internal-test")
+		require.Equal(t, http.StatusServiceUnavailable, result.Code)
+		require.JSONEq(t, `{"reason":"retirement_unavailable"}`, result.Body.String())
+		var record map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(output.Bytes(), &record))
+		require.JSONEq(t, fmt.Sprint(repo.ID), string(record["repo_id"]))
+		require.JSONEq(t, "2", string(record["pr"]))
+		require.JSONEq(t, "456", string(record["source_comment_id"]))
+		require.JSONEq(t, `"digger.plan.retirement_unavailable"`, string(record["msg"]))
+		require.JSONEq(t, `"internal_error"`, string(record["reason"]))
+		require.NotContains(t, output.String(), "fixture database diagnostic")
+	})
 	require.Equal(t, 403, send(org.ExternalId, "other-credential").Code)
 	require.Equal(t, 404, send("foreign", "internal-test").Code)
 	request.InstallationID++

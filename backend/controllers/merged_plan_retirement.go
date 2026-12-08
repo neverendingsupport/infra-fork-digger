@@ -56,34 +56,35 @@ func (d DiggerController) RetireMergedPlanApi(c *gin.Context) {
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"reason": "retirement_disabled"})
 		return
 	}
+	log := slog.With("repo_id", repo, "pr", pr, "source_comment_id", comment)
 	ctx, cancel := context.WithTimeout(c.Request.Context(), planContextDeadline)
 	defer cancel()
 	ext, scope := c.GetString(middleware.ORGANISATION_ID_KEY), c.GetString(middleware.ORGANISATION_SOURCE_KEY)
 	binding, err := models.DB.PlanContextBinding(ctx, ext, scope, uint(repo))
 	if err != nil {
-		writeMergedPlanError(c, err)
+		writeMergedPlanError(c, log, err)
 		return
 	}
 	if binding.AppID != request.AppID || binding.InstallationID != request.InstallationID {
-		writeMergedPlanError(c, models.ErrPlanContextBinding)
+		writeMergedPlanError(c, log, models.ErrPlanContextBinding)
 		return
 	}
 	clients, err := planContextClients(ctx, d.GithubClientProvider, binding)
 	if err != nil {
-		writeMergedPlanError(c, err)
+		writeMergedPlanError(c, log, err)
 		return
 	}
 	r, err := verifyMergedPlanSource(ctx, clients, binding, int(pr), comment, request.MergedPlanSource)
 	if err != nil {
-		writeMergedPlanError(c, err)
+		writeMergedPlanError(c, log, err)
 		return
 	}
 	receipt, err := models.DB.RetireMergedPlan(ctx, ext, scope, binding, r, actor)
 	if err != nil {
-		writeMergedPlanError(c, err)
+		writeMergedPlanError(c, log, err)
 		return
 	}
-	slog.Info("digger.plan.source_retired", "repo_id", repo, "pr", pr, "source_comment_id", comment)
+	log.Info("digger.plan.source_retired")
 	c.JSON(http.StatusOK, gin.H{"command_retirement": receipt})
 }
 
@@ -124,7 +125,7 @@ func verifyMergedPlanSource(ctx context.Context, g planContextGitHub, b models.P
 	}, nil
 }
 
-func writeMergedPlanError(c *gin.Context, err error) {
+func writeMergedPlanError(c *gin.Context, log *slog.Logger, err error) {
 	var conflict *models.MergedPlanConflict
 	var provider *planContextScopeError
 	switch {
@@ -135,7 +136,7 @@ func writeMergedPlanError(c *gin.Context, err error) {
 	case errors.As(err, &provider):
 		c.AbortWithStatusJSON(provider.Status, gin.H{"reason": provider.Reason})
 	default:
-		slog.Warn("digger.plan.retirement_unavailable", "repo_id", c.Param("repo_id"), "source_comment_id", c.Param("comment_id"), "error", err)
+		log.Warn("digger.plan.retirement_unavailable", "reason", "internal_error")
 		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"reason": "retirement_unavailable"})
 	}
 }
