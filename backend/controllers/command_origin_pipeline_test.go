@@ -73,9 +73,10 @@ func commandPipelineDBFor(t *testing.T, repoFullName string, installationID int6
 	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "pipeline.db")), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, gdb.AutoMigrate(&models.Organisation{}, &models.Repo{}, &models.GithubAppInstallation{},
-		&models.GithubAppInstallationLink{}, &models.DiggerBatch{}, &models.DiggerJob{}, &models.BatchCommandOrigin{},
+		&models.GithubAppInstallationLink{}, &models.DiggerBatch{}, &models.DiggerJob{}, &models.BatchCommandOrigin{}, &models.ReadyHistoricalDrain{},
 		&models.GithubDiggerJobLink{}, &models.DiggerJobParentLink{}, &models.JobToken{}, &models.DetectionRun{}))
 	require.NoError(t, gdb.Exec(`CREATE TABLE command_decisions (repository_id INTEGER NOT NULL, source_comment_id INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repository_id, source_comment_id))`).Error)
+	require.NoError(t, gdb.Exec("CREATE TABLE ready_plan_protocol (id integer PRIMARY KEY, cutover_at datetime NOT NULL)").Error)
 	// The two legacy ORM models reuse idx_org_repo. Preserve the Repo
 	// uniqueness constraint under a test-only name before migrating the other.
 	require.NoError(t, gdb.Exec("CREATE UNIQUE INDEX pipeline_repo_identity ON repos(name, organisation_id)").Error)

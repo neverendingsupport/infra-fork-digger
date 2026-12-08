@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"html/template"
@@ -117,6 +118,12 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 
 	//database migrations
 	models.ConnectDatabase()
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	drainErr := controllers.InstallReadyHistoricalDrain(startupCtx)
+	cancelStartup()
+	if drainErr != nil {
+		panic(fmt.Errorf("install historical Ready drain: %w", drainErr))
+	}
 
 	r := gin.Default()
 
@@ -254,6 +261,7 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 		reposApiGroup.GET("/", controllers.ListReposApi)
 		reposApiGroup.GET("/:repo_id/jobs", controllers.GetJobsForRepoApi)
 		diggerController.RegisterPlanContextAPI(reposApiGroup, Version)
+		diggerController.RegisterReadyOutcomeAPI(reposApiGroup, Version)
 		reposApiGroup.POST("/:repo_id/pulls/:pr_number/plan-comments/:comment_id/retire", diggerController.RetireMergedPlanApi)
 		reposApiGroup.POST("/:repo_id/batches/:batch_id/reconcile-dependencies", diggerController.ReconcileBatchDependenciesApi)
 		reposApiGroup.POST("/:repo_id/batches/:batch_id/retire-failed-dependents", diggerController.StopLegacyDependentApi)
