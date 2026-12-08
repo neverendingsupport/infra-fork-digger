@@ -75,28 +75,35 @@ type CommandProvenanceJob struct {
 }
 
 func (db *Database) GetCommandProvenance(orgID uint, repoFullName string, prNumber int, sourceCommentID int64) (*CommandProvenance, error) {
-	jobs, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil, 0)
+	jobs, _, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil, 0, false)
 	return jobs, err
 }
 
 // GetCommandEvidence reads the requested projections from one snapshot.
 func (db *Database) GetCommandEvidence(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, rejectionVersion int) (*CommandProvenance, *CommandRejection, error) {
-	if repo == nil || orgID != repo.OrganisationID || repo.ID == 0 {
-		return nil, nil, errors.New("invalid command evidence scope")
-	}
-	var scope *Repo
-	if rejectionVersion == 1 || rejectionVersion == 2 {
-		scope = repo
-	}
-	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, scope, rejectionVersion)
+	jobs, rejection, _, err := db.GetPlanSourceEvidence(orgID, repo, prNumber, sourceCommentID, rejectionVersion, false)
+	return jobs, rejection, err
 }
 
-func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo, rejectionVersion int) (*CommandProvenance, *CommandRejection, error) {
+// GetPlanSourceEvidence reads all requested command evidence in the same snapshot.
+func (db *Database) GetPlanSourceEvidence(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, rejectionVersion int, includeRetirement bool) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
+	if repo == nil || orgID != repo.OrganisationID || repo.ID == 0 {
+		return nil, nil, nil, errors.New("invalid command evidence scope")
+	}
+	var scope *Repo
+	if rejectionVersion == 1 || rejectionVersion == 2 || includeRetirement {
+		scope = repo
+	}
+	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, scope, rejectionVersion, includeRetirement)
+}
+
+func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo, rejectionVersion int, includeRetirement bool) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
 	if orgID == 0 || repoFullName == "" || prNumber <= 0 || sourceCommentID <= 0 {
-		return nil, nil, errors.New("command provenance requires organisation, repository, PR and source comment")
+		return nil, nil, nil, errors.New("command provenance requires organisation, repository, PR and source comment")
 	}
 	response := &CommandProvenance{Version: 1, Complete: true, Batches: make([]CommandProvenanceBatch, 0)}
 	var receipt *CommandRejection
+	var retirement *MergedPlanRetirement
 	err := db.GormDB.Transaction(func(tx *gorm.DB) error {
 		var origins []BatchCommandOrigin
 		// Scope the immutable installation snapshot, not mutable batch/report IDs.
@@ -121,16 +128,25 @@ func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumbe
 			response.Batches = append(response.Batches, batch)
 		}
 		if scope != nil && len(response.Batches) == 0 {
-			receipt, err = (&Database{GormDB: tx}).getCommandRejection(orgID, scope, prNumber, sourceCommentID, rejectionVersion)
+			reader := &Database{GormDB: tx}
+			if rejectionVersion != 0 {
+				receipt, err = reader.getCommandRejection(orgID, scope, prNumber, sourceCommentID, rejectionVersion)
+				if err != nil {
+					return err
+				}
+			}
+			if includeRetirement {
+				retirement, err = reader.mergedPlanRetirement(orgID, scope.ID, scope.RepoFullName, prNumber, sourceCommentID)
+			}
 			return err
 		}
 		return nil
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	slog.Debug("digger.command_provenance.queried", "org_id", orgID, "repo", repoFullName, "pr_number", prNumber, "source_comment_id", sourceCommentID, "batch_count", len(response.Batches))
-	return response, receipt, nil
+	return response, receipt, retirement, nil
 }
 
 func commandProvenanceBatch(tx *gorm.DB, origin BatchCommandOrigin) (CommandProvenanceBatch, error) {

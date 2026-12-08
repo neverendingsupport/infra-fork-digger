@@ -252,6 +252,7 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 		reposApiGroup.GET("/", controllers.ListReposApi)
 		reposApiGroup.GET("/:repo_id/jobs", controllers.GetJobsForRepoApi)
 		diggerController.RegisterPlanContextAPI(reposApiGroup, Version)
+		reposApiGroup.POST("/:repo_id/pulls/:pr_number/plan-comments/:comment_id/retire", diggerController.RetireMergedPlanApi)
 		reposApiGroup.POST("/:repo_id/batches/:batch_id/reconcile-dependencies", diggerController.ReconcileBatchDependenciesApi)
 		reposApiGroup.POST("/:repo_id/batches/:batch_id/retire-failed-dependents", diggerController.StopLegacyDependentApi)
 
