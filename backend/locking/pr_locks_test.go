@@ -7,6 +7,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/libs/ci"
@@ -63,6 +64,68 @@ func TestPerformPRLockingActionPostgresRace(t *testing.T) {
 			require.NotNil(t, holder, "project %s", p)
 			assert.Equal(t, winner, *holder, "project %s", p)
 		}
+	}
+}
+
+func TestPerformPRLockingActionChecksAdmissionAfterPostgresWait(t *testing.T) {
+	url := os.Getenv("DIGGER_TEST_POSTGRES_URL")
+	if url == "" {
+		t.Skip("DIGGER_TEST_POSTGRES_URL not set")
+	}
+	gdb, err := gorm.Open(postgres.Open(url), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	previous := models.DB
+	db := &models.Database{GormDB: gdb}
+	models.DB = db
+	t.Cleanup(func() { models.DB = previous })
+	repo := "o/ready-admission-" + uuid.NewString()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderErr := make(chan error, 1)
+	go func() {
+		holderErr <- db.WithRepositoryPRLocks(ctx, repo, RepositoryLockTimeout, func(_ *models.Database) error {
+			close(held)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-held:
+	case err := <-holderErr:
+		t.Fatalf("could not hold repository lock: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	errSuperseded := errors.New("Ready occurrence superseded during wait")
+	admissionRead := make(chan struct{})
+	contenderErr := make(chan error, 1)
+	go func() {
+		contenderErr <- PerformPRLockingActionWithCheck(&digger_config.DiggerConfig{PrLocks: true}, 1,
+			ci.MockPullRequestManager{}, repo, 2, []digger_config.Project{{Name: "project"}}, scheduler.DiggerCommandPlan,
+			func(context.Context) error {
+				close(admissionRead)
+				return errSuperseded
+			})
+	}()
+	select {
+	case <-admissionRead:
+		t.Error("the Ready check ran while another writer still held the repository lock")
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-holderErr)
+	select {
+	case err := <-contenderErr:
+		require.ErrorIs(t, err, errSuperseded)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
 
