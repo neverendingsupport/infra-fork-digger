@@ -86,7 +86,6 @@ func newReadyPipelineWithConfig(t *testing.T, config string) *readyPipeline {
 		"github_app_id": int64(1), "github_app_installation_id": int64(23),
 	}).Error)
 	require.NoError(t, db.GormDB.AutoMigrate(&models.ReadyPlanAttempt{}, &models.DiggerLock{}))
-	require.NoError(t, db.GormDB.Exec("CREATE TABLE ready_plan_protocol (id integer PRIMARY KEY, cutover_at datetime NOT NULL)").Error)
 	require.NoError(t, db.GormDB.Exec("CREATE UNIQUE INDEX ready_pipeline_delivery ON ready_plan_attempts(app_id, installation_id, delivery_id)").Error)
 	p := &readyPipeline{db: db, org: org, repo: repo, ci: &readyPipelineCI{}}
 	payload := fmt.Sprintf(`{"action":"ready_for_review","number":2,
@@ -381,7 +380,6 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 		"github_app_id": int64(1), "github_app_installation_id": int64(23),
 	}).Error)
 	require.NoError(t, db.GormDB.AutoMigrate(&models.ReadyPlanAttempt{}, &models.DiggerLock{}))
-	require.NoError(t, db.GormDB.Exec("CREATE TABLE ready_plan_protocol (id integer PRIMARY KEY, cutover_at datetime NOT NULL)").Error)
 	p := &readyPipeline{db: db, org: org, repo: repo, ci: &readyPipelineCI{}}
 	raw := fmt.Sprintf(`{"action":"ready_for_review","number":3384,
 		"pull_request":{"id":5306988404,"number":3384,"state":"open","draft":false,"updated_at":"2026-12-07T13:14:51Z",
