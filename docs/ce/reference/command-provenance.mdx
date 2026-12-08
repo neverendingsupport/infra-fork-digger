@@ -183,7 +183,9 @@ The provider migration owner can fence redelivery of a historical `digger plan` 
 
 Install the migration with `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED` unset. Before enabling it on the operator-serving backend, verify the repository's Digger batch and job history is intact under the same repository identity. Every comment-plan writer must use the admission transaction shipped in `nes/backend-ee/v0.1.7.32-nes.15` or a compatible successor. Drain any earlier process **and its in-flight handlers**. A replica becoming ready doesn't prove that an earlier handler has stopped. A sender that can schedule plans outside Digger needs separate accounting.
 
-Once the deployment meets those conditions, set `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED=true` on the backend serving the migration owner. This owner can iterate a retained inventory of authenticated creation events. Give the migration process access to the POST through the existing internal operator route. Keep queue consumers on the GET-only route. The internal bearer credential is broad, so the gateway or service boundary must enforce this separation when both kinds of client use the service.
+Keep `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED` unset on **every shared observation listener**. The existing internal API uses a shared bearer, and its caller supplies `DIGGER_USER_ID` for audit. Any holder who can reach an enabled POST route can use it. The header cannot distinguish the migration owner from an observer.
+
+The provider deployment owner runs the migration on a separate management instance connected to the same database. Enable `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED=true` only there and restrict access to that process, for example by binding its management route to the migration process's private loopback network. The process can iterate the inventory of authenticated creation events unattended, recording the POST result for each source. Shared readers keep using the GET with their existing access. If observers can reach the management route, leave the gate off.
 
 ### Fence a source
 
