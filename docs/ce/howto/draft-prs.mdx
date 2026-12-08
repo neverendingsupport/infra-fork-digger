@@ -15,6 +15,8 @@ When a GitHub PR changes status from "draft" to "ready for review":
 - if `allow_draft_prs` is `false`, digger will run `on_pull_request_pushed` (`digger plan` by default), as if the PR had just been opened. With PR locks enabled, this takes the locks that converting to draft released.
 - if `allow_draft_prs` is `true`, digger will not plan again (because pushes to the draft were already planned)
 
+With draft planning disabled, the GitHub backend uses the draft flag on the original opening event. If GitHub delivers that event after the Ready plan finishes, Digger skips it before taking a project lock.
+
 With the Digger backend, a push isn't skipped as a draft when you mark the PR ready at the same moment, because Digger checks the PR's draft status as it handles the push. See [Which commit gets planned](/ce/features/plan-preview#which-commit-gets-planned).
 
 ## Unlocking on changing back to draft
