@@ -102,6 +102,27 @@ func TestReadyPlanPermanentClaimAndTerminalReceiptPostgres(t *testing.T) {
 	require.Equal(t, batch.ID, *finished.BatchID)
 }
 
+func TestReadyHistoricalDrainIsIndependentAndImmutablePostgres(t *testing.T) {
+	db := commandOriginPostgresDB(t, true)
+	drain := ReadyHistoricalDrain{RepositoryID: 71, AppID: 3, InstallationID: 23, FullName: "owner/repo",
+		WriterRevision: strings.Repeat("a", 40), DrainedAt: time.Now().UTC().Add(-time.Second).Truncate(time.Second), SHA256: strings.Repeat("d", 64)}
+	require.NoError(t, db.InstallReadyHistoricalDrain(t.Context(), drain))
+	require.NoError(t, db.InstallReadyHistoricalDrain(t.Context(), drain))
+	stored, err := db.ReadReadyHistoricalDrain(t.Context(), drain.FullName, drain.AppID, drain.InstallationID)
+	require.NoError(t, err)
+	require.Equal(t, drain, *stored)
+	other, err := db.ReadReadyHistoricalDrain(t.Context(), drain.FullName, drain.AppID, drain.InstallationID+1)
+	require.NoError(t, err)
+	require.Nil(t, other)
+	changed := drain
+	changed.SHA256 = strings.Repeat("e", 64)
+	require.Error(t, db.InstallReadyHistoricalDrain(t.Context(), changed))
+	require.Error(t, db.GormDB.Exec("DELETE FROM public.ready_historical_drains").Error)
+	cutover, err := db.ReadReadyPlanCutover(t.Context())
+	require.NoError(t, err)
+	require.True(t, cutover.IsZero())
+}
+
 func TestHistoricalReadyInventoryKeepsOldAndRebasedWorkPostgres(t *testing.T) {
 	db := commandOriginPostgresDB(t, true)
 	org, repo, binding := createPlanContextRepo(t, db, "legacy-ready", 15)

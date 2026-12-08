@@ -69,6 +69,14 @@ func (d DiggerController) receiveGitHubPullRequest(ctx context.Context, event *g
 	if err != nil {
 		return fmt.Errorf("invalid Ready plan cutover: %w", err)
 	}
+	fenced, err := fenceHistoricalReadyDelivery(ctx, gh, event, appID)
+	if err != nil {
+		return err
+	}
+	if fenced {
+		slog.Info("Skipping verified historical Ready delivery", "prNumber", event.GetPullRequest().GetNumber(), "deliveryId", delivery)
+		return nil
+	}
 	if cutover.IsZero() {
 		return handlePullRequestEvent(gh, event, d.CiBackendProvider, appID)
 	}

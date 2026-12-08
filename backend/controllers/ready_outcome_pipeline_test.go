@@ -99,6 +99,8 @@ func newReadyPipelineWithConfig(t *testing.T, config string) *readyPipeline {
 	transport := commandOriginTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := http.StatusOK, "{}"
 		switch {
+		case r.URL.Path == "/repos/owner/repo":
+			body = `{"id":71,"full_name":"owner/repo"}`
 		case strings.HasSuffix(r.URL.Path, "/issues/2/timeline"):
 			body = p.timeline
 		case strings.HasSuffix(r.URL.Path, "/pulls/2"):
@@ -379,6 +381,38 @@ func readyTimelineWithNewCycle(oldAt, newAt time.Time) string {
 		oldAt.Format(time.RFC3339), oldAt.Add(time.Second).Format(time.RFC3339), newAt.Format(time.RFC3339))
 }
 
+func TestRegisteredHistoricalOnlyKeepsOpenReadyOnLegacyPath(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		drainOffset time.Duration
+	}{{"fresh", -time.Second}, {"delayed_pre_drain", time.Second}} {
+		t.Run(test.name, func(t *testing.T) {
+			p := newReadyPipeline(t)
+			t.Setenv(readyPlanCutoverEnv, "")
+			legacy := &recordingCI{}
+			p.controller.CiBackendProvider = legacy
+			readyAt := p.event.GetPullRequest().GetUpdatedAt().Time
+			drain := models.ReadyHistoricalDrain{RepositoryID: 71, FullName: p.repo.RepoFullName,
+				AppID: 1, InstallationID: 23, DrainedAt: readyAt.Add(test.drainOffset), WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+			require.NoError(t, p.db.InstallReadyHistoricalDrain(t.Context(), drain))
+			original := p.timeline
+			p.timeline = "{unavailable before legacy admission"
+			p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+			require.Len(t, legacy.runs, 2, "both independent projects dispatch through legacy without a timeline read")
+			p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+			require.Len(t, legacy.runs, 2, "the existing same-head check still suppresses duplication")
+			var attempts int64
+			require.NoError(t, p.db.GormDB.Model(&models.ReadyPlanAttempt{}).Count(&attempts).Error)
+			require.Zero(t, attempts)
+			p.timeline = original
+			read := p.read(t, 101, p.org.ExternalId, p.event.GetPullRequest().GetHead().GetSHA(), http.StatusOK)
+			require.Equal(t, "historical_unsupported", read["state"])
+			require.Equal(t, "historical_only", read["protocol_mode"])
+			require.NotContains(t, read, "cutover_at")
+		})
+	}
+}
+
 func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.T) {
 	// These GitHub coordinates come from the archived #3384 incident. The test
 	// signs a local delivery and seeds independent work in disposable storage.
@@ -388,7 +422,7 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	const mergeCommit = "38bfec56c13acf2a940881d776dd8807bdce85d3"
 	const eventID = 38487946077
 	cutover := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
-	t.Setenv(readyPlanCutoverEnv, cutover.Format(time.RFC3339))
+	t.Setenv(readyPlanCutoverEnv, "")
 	t.Setenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS", "0")
 	db, org, repo := commandPipelineDBFor(t, fullName, 23)
 	require.NoError(t, db.GormDB.Model(&repo).Updates(map[string]any{
@@ -430,7 +464,13 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	refusal := p.read(t, eventID, org.ExternalId, oldHead, http.StatusOK)
 	require.Equal(t, "historical_unsupported", refusal["state"])
 	require.Equal(t, false, refusal["terminal_without_dispatch"])
-	t.Setenv(historicalReadyDrainEvidenceEnv, strings.Repeat("d", 64))
+	drain := models.ReadyHistoricalDrain{RepositoryID: 954216504, FullName: fullName, AppID: 1, InstallationID: 23,
+		DrainedAt: cutover, WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+	attestation, err := json.Marshal(drain)
+	require.NoError(t, err)
+	t.Setenv(readyHistoricalDrainEnv, string(attestation))
+	require.NoError(t, InstallReadyHistoricalDrain(t.Context()))
+	t.Setenv(readyHistoricalDrainEnv, "")
 	batch := models.DiggerBatch{ID: uuid.New(), DiggerBatchID: "rebased", RepoFullName: fullName, PrNumber: 3384,
 		CommitSha: mergedHead, VCS: models.DiggerVCSGithub, GithubInstallationId: 23, BatchType: scheduler.DiggerCommandPlan}
 	require.NoError(t, db.GormDB.Create(&batch).Error)
@@ -441,15 +481,19 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 
 	before := reads
 	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
-	require.Equal(t, before, reads, "the post-cutover writer stops the authentic old source at ingress")
+	require.Equal(t, before+1, reads, "the historical-only writer verifies the closed source before it can report, lock, or queue")
 	fenced := p.read(t, eventID, org.ExternalId, oldHead, http.StatusOK)
 	require.Equal(t, "historical_closed_head_fenced", fenced["state"])
+	require.Equal(t, "historical_only", fenced["protocol_mode"])
+	require.NotContains(t, fenced, "cutover_at")
 	require.Equal(t, false, fenced["terminal_without_dispatch"])
 	historical := fenced["historical"].(map[string]any)
 	require.Equal(t, true, historical["future_delivery_fenced"])
 	require.Equal(t, "unknown", historical["prior_execution"])
 	require.Equal(t, float64(241506679), historical["sender_id"])
 	require.Equal(t, mergedHead, historical["merged_head_sha"])
+	require.Equal(t, drain.DrainedAt.Format(time.RFC3339), historical["drained_at"])
+	require.Equal(t, drain.WriterRevision, historical["writer_revision"])
 	work := historical["observed_work"].(map[string]any)
 	require.Len(t, work["batches"], 1)
 	require.Len(t, work["jobs"], 1)

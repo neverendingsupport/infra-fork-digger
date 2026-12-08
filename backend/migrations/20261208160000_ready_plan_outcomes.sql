@@ -70,3 +70,19 @@ CREATE TRIGGER keep_ready_plan_attempt BEFORE UPDATE OR DELETE ON public.ready_p
     FOR EACH ROW EXECUTE FUNCTION public.keep_ready_plan_attempt();
 CREATE TRIGGER keep_ready_plan_attempts_no_truncate BEFORE TRUNCATE ON public.ready_plan_attempts
     FOR EACH STATEMENT EXECUTE FUNCTION public.keep_ready_plan_attempt();
+
+CREATE TABLE public.ready_historical_drains (
+    repository_id bigint NOT NULL CHECK (repository_id > 0),
+    app_id bigint NOT NULL CHECK (app_id > 0),
+    installation_id bigint NOT NULL CHECK (installation_id > 0),
+    full_name text NOT NULL CHECK (length(full_name) BETWEEN 1 AND 256),
+    writer_revision text NOT NULL CHECK (writer_revision ~ '^[a-f0-9]{40}$'),
+    drained_at timestamptz NOT NULL,
+    sha256 text NOT NULL CHECK (sha256 ~ '^[a-f0-9]{64}$'),
+    PRIMARY KEY (repository_id, app_id, installation_id),
+    UNIQUE (full_name, app_id, installation_id)
+);
+CREATE TRIGGER keep_ready_historical_drain BEFORE UPDATE OR DELETE ON public.ready_historical_drains
+    FOR EACH ROW EXECUTE FUNCTION public.keep_command_decision();
+CREATE TRIGGER keep_ready_historical_drains_no_truncate BEFORE TRUNCATE ON public.ready_historical_drains
+    FOR EACH STATEMENT EXECUTE FUNCTION public.keep_command_decision();

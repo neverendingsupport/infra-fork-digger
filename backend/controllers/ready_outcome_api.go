@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,11 +14,8 @@ import (
 	"github.com/diggerhq/digger/backend/middleware"
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/gin-gonic/gin"
+	"github.com/google/go-github/v61/github"
 )
-
-const historicalReadyDrainEvidenceEnv = "DIGGER_READY_OUTCOME_DRAIN_SHA256"
-
-var historicalReadyDrainEvidenceSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type readyOutcomeRequest struct {
 	repoID         uint
@@ -43,7 +38,7 @@ func (d DiggerController) RegisterReadyOutcomeAPI(repos *gin.RouterGroup, revisi
 		ctx, cancel := context.WithTimeout(c.Request.Context(), planContextDeadline)
 		defer cancel()
 		cutover, err := readyPlanCutover(ctx, false)
-		if err != nil || cutover.IsZero() || revision == "" || revision == "dev" {
+		if err != nil || revision == "" || revision == "dev" {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ready_outcomes_unavailable"})
 			return
 		}
@@ -85,11 +80,14 @@ func (d DiggerController) readReadyOutcome(ctx context.Context, q readyOutcomeRe
 		return nil, http.StatusServiceUnavailable, errors.New("ready_outcome_unavailable")
 	}
 	result := gin.H{
-		"version": 1, "provider_revision": revision, "cutover_at": cutover,
+		"version": 1, "provider_revision": revision, "protocol_mode": "historical_only",
 		"digger_repo_id": binding.RepoID, "full_name": binding.FullName,
 		"app_id": binding.AppID, "installation_id": binding.InstallationID,
 		"pr_number": q.prNumber, "ready_event_id": q.eventID,
 		"terminal_without_dispatch": false,
+	}
+	if !cutover.IsZero() {
+		result["cutover_at"], result["protocol_mode"] = cutover, "prospective"
 	}
 	if attempt != nil {
 		if attempt.HeadSHA != q.headSHA {
@@ -117,7 +115,15 @@ func (d DiggerController) readReadyOutcome(ctx context.Context, q readyOutcomeRe
 		return result, http.StatusOK, nil
 	}
 
-	state, historical, err := d.classifyUnrecordedReady(ctx, binding, q, cutover)
+	drain, err := models.DB.ReadReadyHistoricalDrain(ctx, binding.FullName, binding.AppID, binding.InstallationID)
+	if err != nil {
+		return nil, http.StatusServiceUnavailable, errors.New("ready_outcome_drain_unavailable")
+	}
+	if drain == nil && cutover.IsZero() {
+		result["state"] = "historical_unsupported"
+		return result, http.StatusOK, nil
+	}
+	state, historical, err := d.classifyUnrecordedReady(ctx, binding, q, cutover, drain)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, errors.New("ready_outcome_timeline_unavailable")
 	}
@@ -128,7 +134,7 @@ func (d DiggerController) readReadyOutcome(ctx context.Context, q readyOutcomeRe
 	return result, http.StatusOK, nil
 }
 
-func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding models.PlanContextBinding, q readyOutcomeRequest, cutover time.Time) (string, gin.H, error) {
+func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding models.PlanContextBinding, q readyOutcomeRequest, cutover time.Time, drain *models.ReadyHistoricalDrain) (string, gin.H, error) {
 	owner, name, ok := strings.Cut(binding.FullName, "/")
 	if !ok {
 		return "", nil, fmt.Errorf("Ready outcome repository name is invalid")
@@ -142,26 +148,29 @@ func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding m
 		return "", nil, err
 	}
 	for _, event := range events {
-		if event.GetEvent() == "ready_for_review" && event.GetID() == q.eventID {
-			at := event.GetCreatedAt().Time
-			if !at.IsZero() && at.Before(cutover) {
-				return d.readHistoricalReady(ctx, binding, q, cutover, at, event.GetActor().GetID(), owner, name)
-			}
-			return "unrecorded", nil, nil
+		if event.GetEvent() != "ready_for_review" || event.GetID() != q.eventID {
+			continue
 		}
+		at, sender := event.GetCreatedAt().Time, event.GetActor().GetID()
+		if at.IsZero() || sender <= 0 {
+			return "occurrence_unverified", nil, nil
+		}
+		if drain != nil && at.Before(drain.DrainedAt) {
+			correlated, err := correlateReadyEvent(events, &models.ReadyPlanAttempt{ReadyAt: at, SenderID: sender})
+			if err != nil || correlated != q.eventID {
+				return "occurrence_unverified", nil, nil
+			}
+			return d.readHistoricalReady(ctx, client, binding, q, *drain, at, sender, owner, name)
+		}
+		if cutover.IsZero() || at.Before(cutover) {
+			return "historical_unsupported", nil, nil
+		}
+		return "unrecorded", nil, nil
 	}
 	return "occurrence_unverified", nil, nil
 }
 
-func (d DiggerController) readHistoricalReady(ctx context.Context, binding models.PlanContextBinding, q readyOutcomeRequest, cutover, readyAt time.Time, senderID int64, owner, name string) (string, gin.H, error) {
-	drainEvidence := os.Getenv(historicalReadyDrainEvidenceEnv)
-	if senderID <= 0 || !historicalReadyDrainEvidenceSHA.MatchString(drainEvidence) || !cutover.Before(time.Now()) {
-		return "historical_unsupported", nil, nil
-	}
-	client, _, err := d.GithubClientProvider.Get(binding.AppID, binding.InstallationID)
-	if err != nil || client == nil {
-		return "", nil, errors.New("Historical Ready installation is unavailable")
-	}
+func (d DiggerController) readHistoricalReady(ctx context.Context, client *github.Client, binding models.PlanContextBinding, q readyOutcomeRequest, drain models.ReadyHistoricalDrain, readyAt time.Time, senderID int64, owner, name string) (string, gin.H, error) {
 	repo, _, err := client.Repositories.Get(ctx, owner, name)
 	if err != nil {
 		return "", nil, err
@@ -170,14 +179,9 @@ func (d DiggerController) readHistoricalReady(ctx context.Context, binding model
 	if err != nil {
 		return "", nil, err
 	}
-	closed := pr.GetClosedAt().Time
-	merged := pr.GetMergedAt().Time
-	head := pr.GetHead().GetSHA()
-	if repo.GetID() <= 0 || repo.GetFullName() != binding.FullName ||
-		pr.GetID() <= 0 || pr.GetNumber() != q.prNumber || pr.GetBase().GetRepo().GetID() != repo.GetID() ||
-		pr.GetState() != "closed" || !pr.GetMerged() || !readyPlanSHA.MatchString(pr.GetMergeCommitSHA()) ||
-		!readyPlanSHA.MatchString(head) || head == q.headSHA || !readyAt.Before(merged) ||
-		closed.Before(merged) || !closed.Before(cutover) {
+	if repo.GetID() != drain.RepositoryID || repo.GetFullName() != binding.FullName || pr.GetID() <= 0 ||
+		pr.GetNumber() != q.prNumber || pr.GetBase().GetRepo().GetID() != repo.GetID() ||
+		!closedHistoricalReady(pr, q.headSHA, readyAt, drain.DrainedAt) {
 		return "historical_unsupported", nil, nil
 	}
 	work, err := models.DB.ReadHistoricalReadyWork(ctx, binding, q.prNumber)
@@ -186,9 +190,9 @@ func (d DiggerController) readHistoricalReady(ctx context.Context, binding model
 	}
 	return "historical_closed_head_fenced", gin.H{
 		"github_repository_id": repo.GetID(), "github_pull_request_id": pr.GetID(),
-		"ready_at": readyAt, "sender_id": senderID, "merged_at": merged, "closed_at": closed,
-		"requested_old_head_sha": q.headSHA, "merged_head_sha": head,
-		"merge_commit_sha": pr.GetMergeCommitSHA(), "drain_evidence_sha256": drainEvidence,
+		"ready_at": readyAt, "sender_id": senderID, "merged_at": pr.GetMergedAt().Time, "closed_at": pr.GetClosedAt().Time,
+		"requested_old_head_sha": q.headSHA, "merged_head_sha": pr.GetHead().GetSHA(), "merge_commit_sha": pr.GetMergeCommitSHA(),
+		"drained_at": drain.DrainedAt, "writer_revision": drain.WriterRevision, "drain_evidence_sha256": drain.SHA256,
 		"future_delivery_fenced": true, "prior_execution": "unknown", "observed_work": work,
 	}, nil
 }

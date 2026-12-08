@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"html/template"
@@ -117,6 +118,12 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 
 	//database migrations
 	models.ConnectDatabase()
+	startupCtx, cancelStartup := context.WithTimeout(context.Background(), 15*time.Second)
+	drainErr := controllers.InstallReadyHistoricalDrain(startupCtx)
+	cancelStartup()
+	if drainErr != nil {
+		panic(fmt.Errorf("install historical Ready drain: %w", drainErr))
+	}
 
 	r := gin.Default()
 
