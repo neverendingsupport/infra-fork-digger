@@ -65,7 +65,7 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	merged := true
 	body := historicalPlanTestBody
 	mergeSHA := strings.Repeat("a", 40)
-	fixture := planContextAPITestGitHub{key: key,
+	fixture := planContextAPITestGitHub{key: key, installedAt: &created,
 		prMutator: func(_ int, _ *github.Repository, pr *github.PullRequest) {
 			pr.State = github.String("closed")
 			pr.Merged = &merged
@@ -125,6 +125,40 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	request.InstallationID++
 	require.Equal(t, 404, send(org.ExternalId, "internal-test").Code)
 	request.InstallationID--
+	setInstalledAt := func(at *github.Timestamp) {
+		fixture.mu.Lock()
+		defer fixture.mu.Unlock()
+		fixture.installedAt = at
+	}
+	later := &github.Timestamp{Time: created.Add(time.Second)}
+	for _, tc := range []struct {
+		name        string
+		installedAt *github.Timestamp
+	}{
+		{"missing installation creation time", nil},
+		{"zero installation creation time", &github.Timestamp{}},
+		{"installation created after the comment", later},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setInstalledAt(tc.installedAt)
+			priorCalls := len(fixture.requests())
+			response := send(org.ExternalId, "internal-test")
+			require.Equal(t, http.StatusNotFound, response.Code, response.Body.String())
+			require.JSONEq(t, `{"reason":"repository_binding_unavailable"}`, response.Body.String())
+			require.Equal(t, []string{"GET /repos/owner/repo/installation"}, fixture.requests()[priorCalls:])
+			var decisions int64
+			require.NoError(t, db.GormDB.Table("command_decisions").Count(&decisions).Error)
+			require.Zero(t, decisions)
+		})
+	}
+	// A later timestamp supplied by the caller must still match the original comment.
+	setInstalledAt(later)
+	request.SourceCreatedAt = created.Add(2 * time.Second)
+	response := send(org.ExternalId, "internal-test")
+	require.Equal(t, http.StatusConflict, response.Code)
+	require.JSONEq(t, `{"reason":"original_plan_creation_unverified"}`, response.Body.String())
+	request.SourceCreatedAt = created.Time
+	setInstalledAt(&created)
 	merged = false
 	require.Equal(t, 409, send(org.ExternalId, "internal-test").Code)
 	merged = true
@@ -138,8 +172,14 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	projection := "pr_number=2&source_comment_id=456&command_rejection_version=2&command_retirement_version=1"
 	before := getRejectionEvidence(t, &repo, &org, projection, 200)
 	require.JSONEq(t, "null", string(before["command_retirement"]))
+	// An installation created at the same instant as the comment qualifies.
+	priorCalls := len(fixture.requests())
 	result := send(org.ExternalId, "internal-test")
 	require.Equal(t, 200, result.Code, result.Body.String())
+	require.Equal(t, []string{
+		"GET /repos/owner/repo/installation", "POST /app/installations/29/access_tokens",
+		"GET /repos/owner/repo/pulls/2", "GET /repos/owner/repo/issues/comments/456",
+	}, fixture.requests()[priorCalls:])
 	var accepted struct {
 		Retirement models.MergedPlanRetirement `json:"command_retirement"`
 	}
@@ -154,6 +194,7 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	require.Equal(t, repo.RepoFullName, r.RepoFullName)
 	require.Equal(t, 2, r.PRNumber)
 	require.EqualValues(t, 456, r.SourceCommentID)
+	setInstalledAt(&github.Timestamp{Time: created.Add(-time.Second)})
 	require.JSONEq(t, result.Body.String(), send(org.ExternalId, "internal-test").Body.String())
 	// Reconnect with a fresh pool, then exercise the unmodified .nes.15 admission boundary.
 	models.DB = &models.Database{GormDB: commandFixturePostgresConnect(t, db.GormDB.Dialector.(*postgres.Dialector).DSN)}

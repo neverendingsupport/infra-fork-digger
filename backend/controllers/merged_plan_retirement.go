@@ -95,7 +95,9 @@ func verifyMergedPlanSource(ctx context.Context, g planContextGitHub, b models.P
 	if err != nil {
 		return r, planContextProviderError(err)
 	}
-	if install.GetID() != b.InstallationID || install.GetAppID() != b.AppID || install.SuspendedAt != nil || install.GetAccount().GetID() <= 0 {
+	installedAt := install.GetCreatedAt()
+	if install.GetID() != b.InstallationID || install.GetAppID() != b.AppID || install.SuspendedAt != nil || install.GetAccount().GetID() <= 0 ||
+		installedAt.IsZero() || installedAt.After(source.SourceCreatedAt) {
 		return r, models.ErrPlanContextBinding
 	}
 	pull, _, err := g.installation.PullRequests.Get(ctx, owner, name, pr)
