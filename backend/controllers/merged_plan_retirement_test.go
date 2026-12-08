@@ -27,9 +27,10 @@ import (
 )
 
 const historicalPlanTestBody = "digger plan\n\n<!-- infrabot:digger-plan-recovery claim=3c7e9be1-fcb2-4e33-acdf-e167d28da631 blocker=17 trigger-comment=127 head=1111111111111111111111111111111111111111 -->"
+const bundlePlanTestBody = "digger plan\n\n<!-- infrabot:bundle-plan:cb5971d9-ce59-46f6-b8c8-76522bfc2e67:1111111111111111111111111111111111111111:3c7e9be1-fcb2-4e33-acdf-e167d28da631 -->"
 
 func TestHistoricalPlanBody(t *testing.T) {
-	for _, body := range []string{"digger plan", "digger plan -p dev", historicalPlanTestBody} {
+	for _, body := range []string{"digger plan", "digger plan -p dev", historicalPlanTestBody, bundlePlanTestBody} {
 		require.True(t, historicalPlanBody(body))
 		cmd, err := scheduler.GetCommandFromComment(body)
 		require.NoError(t, err)
@@ -39,12 +40,28 @@ func TestHistoricalPlanBody(t *testing.T) {
 		historicalPlanTestBody + "\ndigger apply", strings.Replace(historicalPlanTestBody, "digger plan", "digger apply", 1),
 		strings.Replace(historicalPlanTestBody, "3c7e9be1", "bogus", 1), strings.Replace(historicalPlanTestBody, "trigger-comment=127", "trigger-comment=0", 1),
 		strings.Replace(historicalPlanTestBody, "head=", "unknown=", 1), "digger plan\n\n<!-- other -->",
+		bundlePlanTestBody + "\ndigger apply",
+		strings.Replace(bundlePlanTestBody, "digger plan", "digger plan -p dev", 1),
+		strings.Replace(bundlePlanTestBody, "cb5971d9", "bogus", 1),
+		strings.Replace(bundlePlanTestBody, "11111111", "ABCDEFGH", 1),
+		strings.Replace(bundlePlanTestBody, ":3c7e9be1", ":extra:3c7e9be1", 1),
+		strings.Replace(bundlePlanTestBody, "\n\n", "\n", 1),
 	} {
 		require.False(t, historicalPlanBody(body), body)
 	}
 }
 
 func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
+	t.Run("recovery_plan", func(t *testing.T) {
+		testMergedPlanRetirementAuthenticatedAPI(t, historicalPlanTestBody)
+	})
+	t.Run("initial_bundle_plan", func(t *testing.T) {
+		testMergedPlanRetirementAuthenticatedAPI(t, bundlePlanTestBody)
+	})
+}
+
+func testMergedPlanRetirementAuthenticatedAPI(t *testing.T, originalBody string) {
+	t.Helper()
 	db := CommandPostgresDB(t)
 	prev := models.DB
 	models.DB = db
@@ -63,7 +80,7 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	created := github.Timestamp{Time: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}
 	updated := created
 	merged := true
-	body := historicalPlanTestBody
+	body := originalBody
 	mergeSHA := strings.Repeat("a", 40)
 	fixture := planContextAPITestGitHub{key: key, installedAt: &created,
 		prMutator: func(_ int, _ *github.Repository, pr *github.PullRequest) {
@@ -167,7 +184,7 @@ func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
 	updated = created
 	body = "digger apply"
 	require.Equal(t, 409, send(org.ExternalId, "internal-test").Code)
-	body = historicalPlanTestBody
+	body = originalBody
 
 	projection := "pr_number=2&source_comment_id=456&command_rejection_version=2&command_retirement_version=1"
 	before := getRejectionEvidence(t, &repo, &org, projection, 200)

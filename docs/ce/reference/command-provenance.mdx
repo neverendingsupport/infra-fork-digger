@@ -177,7 +177,9 @@ After deployment, exercise a fresh comment against a controlled open lock and re
 
 ## Retire a historical plan comment on a merged PR
 
-The provider migration owner can fence redelivery of a historical `digger plan` or `digger plan -p PROJECT` creation. The historical unscoped queue form may carry its original Infrabot recovery marker with claim, blocker, trigger-comment and head fields. Include both lines and the blank line between them in the digest. The receipt identifies the comment, its original body digest and creation time, and the merged PR that Digger observed. GitHub's issue comment creation has no original head SHA. Digger keeps prior execution unknown.
+The provider migration owner can fence redelivery of a historical `digger plan` or `digger plan -p PROJECT` creation. Infrabot also posted unscoped plans with a blank line followed by one HTML comment. Its recovery marker contains the claim, blocker, trigger comment and head. Its initial bundle marker has the form `<!-- infrabot:bundle-plan:BUNDLE_UUID:HEAD_SHA:GENERATION_UUID -->`. Include the marker and its preceding blank line in the body digest.
+
+The receipt identifies the original comment by its digest and creation time. Digger reads the merged head and merge commit from GitHub. A rebase can change the head after Infrabot posts its marker. Prior execution stays unknown.
 
 ### Qualify the writers
 
