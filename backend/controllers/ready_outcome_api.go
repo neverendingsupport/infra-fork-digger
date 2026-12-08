@@ -155,7 +155,7 @@ func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding m
 		if at.IsZero() || sender <= 0 {
 			return "occurrence_unverified", nil, nil
 		}
-		if drain != nil && at.Before(drain.DrainedAt) {
+		if drain != nil && at.Before(drain.ClosedBefore) {
 			correlated, err := correlateReadyEvent(events, &models.ReadyPlanAttempt{ReadyAt: at, SenderID: sender})
 			if err != nil || correlated != q.eventID {
 				return "occurrence_unverified", nil, nil
@@ -181,7 +181,7 @@ func (d DiggerController) readHistoricalReady(ctx context.Context, client *githu
 	}
 	if repo.GetID() != drain.RepositoryID || repo.GetFullName() != binding.FullName || pr.GetID() <= 0 ||
 		pr.GetNumber() != q.prNumber || pr.GetBase().GetRepo().GetID() != repo.GetID() ||
-		!closedHistoricalReady(pr, q.headSHA, readyAt, drain.DrainedAt) {
+		!closedHistoricalReady(pr, q.headSHA, readyAt, drain.ClosedBefore) {
 		return "historical_unsupported", nil, nil
 	}
 	work, err := models.DB.ReadHistoricalReadyWork(ctx, binding, q.prNumber)
@@ -192,7 +192,7 @@ func (d DiggerController) readHistoricalReady(ctx context.Context, client *githu
 		"github_repository_id": repo.GetID(), "github_pull_request_id": pr.GetID(),
 		"ready_at": readyAt, "sender_id": senderID, "merged_at": pr.GetMergedAt().Time, "closed_at": pr.GetClosedAt().Time,
 		"requested_old_head_sha": q.headSHA, "merged_head_sha": pr.GetHead().GetSHA(), "merge_commit_sha": pr.GetMergeCommitSHA(),
-		"drained_at": drain.DrainedAt, "writer_revision": drain.WriterRevision, "drain_evidence_sha256": drain.SHA256,
+		"drained_at": drain.DrainedAt, "closed_before": drain.ClosedBefore, "writer_revision": drain.WriterRevision, "drain_evidence_sha256": drain.SHA256,
 		"future_delivery_fenced": true, "prior_execution": "unknown", "observed_work": work,
 	}, nil
 }

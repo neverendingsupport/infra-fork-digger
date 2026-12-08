@@ -41,15 +41,14 @@ func InstallReadyHistoricalDrain(ctx context.Context) error {
 	owner, name, ok := strings.Cut(drain.FullName, "/")
 	if !ok || owner == "" || name == "" || strings.Contains(name, "/") || len(drain.FullName) > 256 ||
 		drain.RepositoryID <= 0 || drain.AppID <= 0 || drain.InstallationID <= 0 ||
-		!readyPlanSHA.MatchString(drain.WriterRevision) || !readyDrainEvidenceSHA.MatchString(drain.SHA256) ||
-		drain.DrainedAt.IsZero() || drain.DrainedAt.Nanosecond() != 0 || !drain.DrainedAt.Before(time.Now()) {
+		!readyPlanSHA.MatchString(drain.WriterRevision) || !readyDrainEvidenceSHA.MatchString(drain.SHA256) {
 		return errors.New("invalid historical Ready drain binding")
 	}
 	return models.DB.InstallReadyHistoricalDrain(ctx, drain)
 }
 
 // fenceHistoricalReadyDelivery leaves fresh deliveries on their existing path.
-// A delayed pre-drain delivery must be classified before legacy reporting or
+// A delivery before the close boundary must be classified before legacy reporting or
 // locking, using the same closed/head condition as the authenticated read API.
 func fenceHistoricalReadyDelivery(ctx context.Context, gh utils.GithubClientProvider, event *github.PullRequestEvent, appID int64) (bool, error) {
 	repo, pr := event.GetRepo(), event.GetPullRequest()
@@ -59,7 +58,7 @@ func fenceHistoricalReadyDelivery(ctx context.Context, gh utils.GithubClientProv
 	}
 	installationID := event.GetInstallation().GetID()
 	drain, err := models.DB.ReadReadyHistoricalDrain(ctx, repo.GetFullName(), appID, installationID)
-	if err != nil || drain == nil || !readyAt.Before(drain.DrainedAt) {
+	if err != nil || drain == nil || !readyAt.Before(drain.ClosedBefore) {
 		return false, err
 	}
 	if drain.RepositoryID != repo.GetID() || pr.GetBase().GetRepo().GetID() != repo.GetID() || event.GetSender().GetID() <= 0 {
@@ -77,12 +76,12 @@ func fenceHistoricalReadyDelivery(ctx context.Context, gh utils.GithubClientProv
 		(current.GetState() != "open" && current.GetState() != "closed") || !readyPlanSHA.MatchString(current.GetHead().GetSHA()) {
 		return false, errors.New("delayed Ready pull request lacks authenticated state")
 	}
-	return closedHistoricalReady(current, pr.GetHead().GetSHA(), readyAt, drain.DrainedAt), nil
+	return closedHistoricalReady(current, pr.GetHead().GetSHA(), readyAt, drain.ClosedBefore), nil
 }
 
-func closedHistoricalReady(pr *github.PullRequest, oldHead string, readyAt, drainedAt time.Time) bool {
+func closedHistoricalReady(pr *github.PullRequest, oldHead string, readyAt, closedBefore time.Time) bool {
 	merged, closed := pr.GetMergedAt().Time, pr.GetClosedAt().Time
 	return pr.GetState() == "closed" && pr.GetMerged() && readyPlanSHA.MatchString(pr.GetMergeCommitSHA()) &&
 		readyPlanSHA.MatchString(pr.GetHead().GetSHA()) && pr.GetHead().GetSHA() != oldHead &&
-		!readyAt.IsZero() && readyAt.Before(merged) && !closed.Before(merged) && closed.Before(drainedAt)
+		!readyAt.IsZero() && readyAt.Before(merged) && !closed.Before(merged) && closed.Before(closedBefore)
 }

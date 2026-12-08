@@ -172,16 +172,20 @@ func (p *readyPipeline) deliver(t *testing.T, delivery string, signed bool) {
 
 func (p *readyPipeline) read(t *testing.T, id int, org, head string, wantStatus int) map[string]any {
 	t.Helper()
+	const token = "ready-reader-fixture"
+	t.Setenv("DIGGER_INTERNAL_SECRET", token)
 	router := gin.New()
-	api := router.Group("/api/repos", func(c *gin.Context) {
-		c.Set(middleware.ORGANISATION_ID_KEY, org)
-		c.Set(middleware.ORGANISATION_SOURCE_KEY, "test")
-	})
+	api := router.Group("/api/repos", middleware.InternalApiAuth(), middleware.HeadersApiAuth())
 	p.controller.RegisterReadyOutcomeAPI(api, strings.Repeat("c", 40))
 	w := httptest.NewRecorder()
 	path := fmt.Sprintf("/api/repos/%d/pulls/%d/ready-outcomes/%d?head_sha=%s&installation_id=%d",
 		p.repo.ID, p.event.GetPullRequest().GetNumber(), id, head, p.event.GetInstallation().GetID())
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("DIGGER_ORG_ID", org)
+	request.Header.Set("DIGGER_ORG_SOURCE", "test")
+	request.Header.Set("DIGGER_USER_ID", "ready-reader")
+	router.ServeHTTP(w, request)
 	require.Equal(t, wantStatus, w.Code, w.Body.String())
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	var body map[string]any
@@ -381,11 +385,49 @@ func readyTimelineWithNewCycle(oldAt, newAt time.Time) string {
 		oldAt.Format(time.RFC3339), oldAt.Add(time.Second).Format(time.RFC3339), newAt.Format(time.RFC3339))
 }
 
+func TestInstallHistoricalDrainRequiresBothVerifiedBoundaries(t *testing.T) {
+	p := newReadyPipeline(t)
+	drainedAt := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	valid := models.ReadyHistoricalDrain{RepositoryID: 71, FullName: p.repo.RepoFullName,
+		AppID: 1, InstallationID: 23, DrainedAt: drainedAt, ClosedBefore: drainedAt.Add(-time.Second),
+		WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+	install := func(drain models.ReadyHistoricalDrain) error {
+		value, err := json.Marshal(drain)
+		require.NoError(t, err)
+		t.Setenv(readyHistoricalDrainEnv, string(value))
+		return InstallReadyHistoricalDrain(t.Context())
+	}
+	for _, boundaries := range [][2]time.Time{
+		{time.Time{}, valid.DrainedAt},
+		{valid.ClosedBefore, time.Time{}},
+		{valid.DrainedAt.Add(time.Second), valid.DrainedAt},
+		{valid.ClosedBefore.Add(time.Millisecond), valid.DrainedAt},
+		{valid.ClosedBefore, valid.DrainedAt.Add(time.Millisecond)},
+	} {
+		invalid := valid
+		invalid.ClosedBefore, invalid.DrainedAt = boundaries[0], boundaries[1]
+		require.Error(t, install(invalid))
+	}
+	require.NoError(t, install(valid))
+	changed := valid
+	changed.ClosedBefore = valid.DrainedAt
+	require.Error(t, install(changed), "an otherwise valid boundary cannot replace the verified one")
+	changed = valid
+	changed.DrainedAt = valid.DrainedAt.Add(time.Second)
+	require.Error(t, install(changed), "the recorded drain is immutable too")
+}
+
 func TestRegisteredHistoricalOnlyKeepsOpenReadyOnLegacyPath(t *testing.T) {
 	for _, test := range []struct {
 		name        string
-		drainOffset time.Duration
-	}{{"fresh", -time.Second}, {"delayed_pre_drain", time.Second}} {
+		closeOffset time.Duration
+		otherRepo   bool
+	}{
+		{"fresh", -time.Second, false},
+		{"at_close_boundary", 0, false},
+		{"delayed_before_close_boundary", time.Second, false},
+		{"unattested_repository", time.Second, true},
+	} {
 		t.Run(test.name, func(t *testing.T) {
 			p := newReadyPipeline(t)
 			t.Setenv(readyPlanCutoverEnv, "")
@@ -393,7 +435,10 @@ func TestRegisteredHistoricalOnlyKeepsOpenReadyOnLegacyPath(t *testing.T) {
 			p.controller.CiBackendProvider = legacy
 			readyAt := p.event.GetPullRequest().GetUpdatedAt().Time
 			drain := models.ReadyHistoricalDrain{RepositoryID: 71, FullName: p.repo.RepoFullName,
-				AppID: 1, InstallationID: 23, DrainedAt: readyAt.Add(test.drainOffset), WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+				AppID: 1, InstallationID: 23, ClosedBefore: readyAt.Add(test.closeOffset), DrainedAt: readyAt.Add(2 * time.Second), WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+			if test.otherRepo {
+				drain.RepositoryID, drain.FullName = 72, "owner/different-repo"
+			}
 			require.NoError(t, p.db.InstallReadyHistoricalDrain(t.Context(), drain))
 			original := p.timeline
 			p.timeline = "{unavailable before legacy admission"
@@ -433,12 +478,18 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	raw := fmt.Sprintf(`{"action":"ready_for_review","number":3384,
 		"pull_request":{"id":5306988404,"number":3384,"state":"open","draft":false,"updated_at":"2026-12-07T13:14:51Z",
 			"head":{"ref":"old-fixture","sha":%q},"base":{"ref":"main","sha":%q,"repo":{"id":954216504}}},
-		"repository":{"id":954216504,"name":"infra-terraform","full_name":%q,"default_branch":"main","owner":{"login":"neverendingsupport"}},
+		"repository":{"id":954216504,"name":"infra-terraform","full_name":%q,"default_branch":"main","clone_url":"file:///nonexistent-ready-fixture","owner":{"login":"neverendingsupport"}},
 		"installation":{"id":23},"sender":{"id":241506679,"login":"infrabot[bot]"}}`, oldHead, strings.Repeat("b", 40), fullName)
 	require.NoError(t, json.Unmarshal([]byte(raw), &p.event))
 	currentHead := mergedHead
-	reads := 0
+	closedAt := "2026-12-07T22:16:58Z"
+	reads, legacyReports := 0, 0
 	transport := commandOriginTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/issues/3384/comments") {
+			legacyReports++
+			return &http.Response{StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":9000}`)), Request: r}, nil
+		}
 		if r.Method != http.MethodGet {
 			return nil, fmt.Errorf("unexpected historical GitHub write: %s", r.URL.Path)
 		}
@@ -449,8 +500,8 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 			body = fmt.Sprintf(`[{"id":%d,"event":"ready_for_review","created_at":"2026-12-07T13:14:51Z","actor":{"id":241506679}}]`, eventID)
 		case strings.HasSuffix(r.URL.Path, "/pulls/3384"):
 			body = fmt.Sprintf(`{"id":5306988404,"number":3384,"state":"closed","merged":true,
-				"merged_at":"2026-12-07T22:16:58Z","closed_at":"2026-12-07T22:16:58Z","merge_commit_sha":%q,
-				"head":{"ref":"rebased-fixture","sha":%q},"base":{"ref":"main","repo":{"id":954216504}}}`, mergeCommit, currentHead)
+				"merged_at":%q,"closed_at":%q,"merge_commit_sha":%q,
+				"head":{"ref":"rebased-fixture","sha":%q},"base":{"ref":"main","repo":{"id":954216504}}}`, closedAt, closedAt, mergeCommit, currentHead)
 		case r.URL.Path != "/repos/"+fullName:
 			return nil, fmt.Errorf("unexpected historical GitHub read: %s", r.URL.Path)
 		}
@@ -465,7 +516,7 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	require.Equal(t, "historical_unsupported", refusal["state"])
 	require.Equal(t, false, refusal["terminal_without_dispatch"])
 	drain := models.ReadyHistoricalDrain{RepositoryID: 954216504, FullName: fullName, AppID: 1, InstallationID: 23,
-		DrainedAt: cutover, WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
+		DrainedAt: cutover, ClosedBefore: cutover.Add(-10 * time.Second), WriterRevision: strings.Repeat("a", 40), SHA256: strings.Repeat("d", 64)}
 	attestation, err := json.Marshal(drain)
 	require.NoError(t, err)
 	t.Setenv(readyHistoricalDrainEnv, string(attestation))
@@ -482,6 +533,7 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	before := reads
 	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
 	require.Equal(t, before+1, reads, "the historical-only writer verifies the closed source before it can report, lock, or queue")
+	require.Zero(t, legacyReports)
 	fenced := p.read(t, eventID, org.ExternalId, oldHead, http.StatusOK)
 	require.Equal(t, "historical_closed_head_fenced", fenced["state"])
 	require.Equal(t, "historical_only", fenced["protocol_mode"])
@@ -493,6 +545,7 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	require.Equal(t, float64(241506679), historical["sender_id"])
 	require.Equal(t, mergedHead, historical["merged_head_sha"])
 	require.Equal(t, drain.DrainedAt.Format(time.RFC3339), historical["drained_at"])
+	require.Equal(t, drain.ClosedBefore.Format(time.RFC3339), historical["closed_before"])
 	require.Equal(t, drain.WriterRevision, historical["writer_revision"])
 	work := historical["observed_work"].(map[string]any)
 	require.Len(t, work["batches"], 1)
@@ -502,6 +555,25 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	require.NoError(t, db.GormDB.Model(&models.ReadyPlanAttempt{}).Count(&attempts).Error)
 	require.Zero(t, attempts, "the old delivery has no invented terminal receipt")
 	require.Empty(t, p.ci.requested)
+
+	// An older Ready may have been admitted on another worker if the PR
+	// closes during overlap. The completed fleet drain alone cannot qualify it.
+	t.Setenv("DIGGER_REPORT_BEFORE_LOADING_CONFIG", "1")
+	for _, closure := range []time.Time{
+		drain.ClosedBefore,
+		drain.ClosedBefore.Add(time.Second),
+		drain.DrainedAt,
+		drain.DrainedAt.Add(time.Second),
+	} {
+		closedAt = closure.Format(time.RFC3339)
+		unsupported := p.read(t, eventID, org.ExternalId, oldHead, http.StatusOK)
+		require.Equal(t, "historical_unsupported", unsupported["state"], closedAt)
+		require.NotContains(t, unsupported, "historical")
+		reports := legacyReports
+		p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+		require.Equal(t, reports+1, legacyReports, "the historical guard leaves a closure outside its scope on the legacy path")
+	}
+	closedAt = "2026-12-07T22:16:58Z"
 	currentHead = oldHead
 	require.Equal(t, "historical_unsupported", p.read(t, eventID, org.ExternalId, oldHead, http.StatusOK)["state"])
 }
