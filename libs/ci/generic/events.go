@@ -2,12 +2,14 @@ package generic
 
 import (
 	"fmt"
+	"slices"
+	"strings"
+
 	"github.com/diggerhq/digger/libs/ci"
 	"github.com/diggerhq/digger/libs/digger_config"
 	"github.com/diggerhq/digger/libs/scheduler"
 	"github.com/dominikbraun/graph"
 	"github.com/samber/lo"
-	"strings"
 )
 
 func GetRunEnvVars(defaultBranch string, prBranch string, projectName string, projectDir string) map[string]string {
@@ -61,51 +63,40 @@ func ExpandImpactedProjects(config *digger_config.DiggerConfig, dependencies gra
 }
 
 func FindAllProjectsDependantOnImpactedProjects(impactedProjects []digger_config.Project, dependencyGraph graph.Graph[string, digger_config.Project]) ([]digger_config.Project, error) {
-	impactedProjectsMap := make(map[string]digger_config.Project)
-	for _, project := range impactedProjects {
-		impactedProjectsMap[project.Name] = project
-	}
-	visited := make(map[string]bool)
-	predecessorMap, err := dependencyGraph.PredecessorMap()
+	dependants, err := dependencyGraph.AdjacencyMap()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get predecessor map")
+		return nil, fmt.Errorf("failed to get project dependency adjacency map: %w", err)
 	}
-	impactedProjectsWithDependantProjects := make([]digger_config.Project, 0)
-	for currentNode := range predecessorMap {
-		// find all roots of the graph
-		if len(predecessorMap[currentNode]) == 0 {
-			err := graph.BFS(dependencyGraph, currentNode, func(node string) bool {
-				currentProject, err := dependencyGraph.Vertex(node)
-				if err != nil {
-					return true
-				}
-				if _, ok := visited[node]; ok {
-					return true
-				}
-				// add a project if it was impacted
-				if _, ok := impactedProjectsMap[node]; ok {
-					impactedProjectsWithDependantProjects = append(impactedProjectsWithDependantProjects, currentProject)
-					visited[node] = true
-					return false
-				} else {
-					// if a project was not impacted, check if it has a parent that was impacted and add it to the map of impacted projects
-					for parent := range predecessorMap[node] {
-						if _, ok := impactedProjectsMap[parent]; ok {
-							impactedProjectsWithDependantProjects = append(impactedProjectsWithDependantProjects, currentProject)
-							impactedProjectsMap[node] = currentProject
-							visited[node] = true
-							return false
-						}
-					}
-				}
-				return false
-			})
-			if err != nil {
-				return nil, err
+
+	// Start at every directly impacted project. A shared descendant is queued
+	// once, and reaching it never interrupts expansion of its siblings.
+	seen := make(map[string]bool, len(impactedProjects))
+	queue := make([]string, 0, len(impactedProjects))
+	for _, project := range impactedProjects {
+		if !seen[project.Name] {
+			seen[project.Name] = true
+			queue = append(queue, project.Name)
+		}
+	}
+	for i := 0; i < len(queue); i++ {
+		for dependant := range dependants[queue[i]] {
+			if !seen[dependant] {
+				seen[dependant] = true
+				queue = append(queue, dependant)
 			}
 		}
 	}
-	return impactedProjectsWithDependantProjects, nil
+
+	slices.Sort(queue)
+	projects := make([]digger_config.Project, 0, len(queue))
+	for _, name := range queue {
+		project, err := dependencyGraph.Vertex(name)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get impacted project %q: %w", name, err)
+		}
+		projects = append(projects, project)
+	}
+	return projects, nil
 }
 
 func ConvertIssueCommentEventToJobs(repoFullName string, requestedBy string, prNumber int, commentBody string, impactedProjectsForComment []digger_config.Project, allImpactedProjects []digger_config.Project, workflows map[string]digger_config.Workflow, prBranchName string, defaultBranch string, performEnvVarInterpolation bool) ([]scheduler.Job, bool, error) {

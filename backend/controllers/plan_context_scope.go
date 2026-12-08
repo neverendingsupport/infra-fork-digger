@@ -159,29 +159,6 @@ func planScopeFromConfig(ctx context.Context, raw []byte, files []string, repo *
 	default:
 		return nil, scopeUnsupported("unsupported_trigger")
 	}
-	if cfg.DependencyConfiguration.Mode == digger_config.DependencyConfigurationHard {
-		seeds := direct
-		if prTarget != nil {
-			seeds = generic.FilterTargetBranchForImpactedProjects(seeds, defaultBranch, base)
-		}
-		uncertain, err := uncertainDependencyNames(ctx, cfg.Projects, seeds)
-		if err != nil {
-			return nil, scopeUnavailable()
-		}
-		for _, p := range cfg.Projects {
-			if !uncertain[p.Name] {
-				continue
-			}
-			// A selector validates its project before target-branch filtering.
-			affectsSelection := selector != "" && p.Name == selector
-			if prTarget == nil && selector == "" {
-				affectsSelection = len(generic.FilterTargetBranchForImpactedProjects([]digger_config.Project{p}, defaultBranch, base)) != 0
-			}
-			if prTarget != nil || affectsSelection {
-				return nil, scopeUnsupported("indeterminate_dependencies")
-			}
-		}
-	}
 	projects, err := generic.ExpandImpactedProjects(cfg, graph, direct, defaultBranch, prTarget)
 	if err != nil {
 		return nil, scopeUnsupported("unsupported_configuration")

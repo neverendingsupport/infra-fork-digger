@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"context"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
@@ -32,6 +31,20 @@ projects:
   dir: deploy
   branch: release
   depends_on: [modules]
+- name: direct-peer
+  dir: stacks/peer
+- name: shared
+  dir: stacks/shared
+  depends_on: [modules, direct-peer]
+- name: sibling
+  dir: stacks/sibling
+  depends_on: [direct-peer]
+- name: release-root
+  dir: stacks/release-root
+  branch: release
+- name: release-child
+  dir: stacks/release-child
+  depends_on: [release-root]
 - name: old-path
   dir: previous
 `
@@ -75,29 +88,51 @@ func scopeTestTransport(t *testing.T, head, config string, files []*github.Commi
 }
 
 func TestPlanContextParityAtWebhookLockBoundary(t *testing.T) {
+	prProjects := []string{"deployment", "direct-peer", "modules", "old-path", "shared", "sibling"}
+	commentProjects := []string{"direct-peer", "modules", "old-path", "release-child", "shared", "sibling"}
+	softProjects := []string{"direct-peer", "modules", "old-path"}
 	for _, test := range []struct {
-		action, selector string
-		allowDraft       bool
-		expected         []string
+		action, selector          string
+		allowDraft, soft, reverse bool
+		expected                  []string
 	}{
-		{"opened", "", false, []string{"deployment", "modules", "old-path"}},
-		{"reopened", "", false, []string{"deployment", "modules", "old-path"}},
-		{"synchronize", "", false, []string{"deployment", "modules", "old-path"}},
-		{"ready_for_review", "", false, []string{"deployment", "modules", "old-path"}},
-		{"ready_for_review", "", true, []string{"deployment", "modules", "old-path"}},
-		{"", "", false, []string{"modules", "old-path"}},
-		{"", "modules", false, []string{"modules"}},
+		{"opened", "", false, false, false, prProjects},
+		{"reopened", "", false, false, false, prProjects},
+		{"synchronize", "", false, false, false, prProjects},
+		{"ready_for_review", "", false, false, false, prProjects},
+		{"ready_for_review", "", true, false, false, prProjects},
+		{"", "", false, false, false, commentProjects},
+		{"ready_for_review", "", false, false, true, prProjects},
+		{"", "", false, false, true, commentProjects},
+		{"", "sibling", false, false, false, []string{"sibling"}},
+		{"ready_for_review", "", false, true, false, softProjects},
+		{"", "", false, true, false, softProjects},
 	} {
-		t.Run(fmt.Sprintf("%s/%s/drafts-%t", test.action, test.selector, test.allowDraft), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s/%s/drafts-%t/soft-%t/reverse-%t", test.action, test.selector, test.allowDraft, test.soft, test.reverse), func(t *testing.T) {
 			t.Setenv("DIGGER_DUPLICATE_COMMAND_WINDOW", "0")
 			h := newPullRequestHeadHarness(t)
-			config := fmt.Sprintf("allow_draft_prs: %t\n%s", test.allowDraft, scopeParityYAML)
+			config := scopeParityYAML
+			if test.reverse {
+				entries := strings.Split(config, "\n- name:")
+				slices.Reverse(entries[1:])
+				config = strings.Join(entries, "\n- name:")
+			}
+			config = fmt.Sprintf("allow_draft_prs: %t\n%s", test.allowDraft, config)
+			if test.soft {
+				config = "dependency_configuration: {mode: soft}\n" + config
+			}
 			h.cloneURL, h.headSha = commandPipelineCheckout(t, config)
 			repo, pr := scopeTestPR(h.headSha)
 			files := []*github.CommitFile{
 				{Filename: github.String("shared/network/main.tf"), Status: github.String("modified")},
 				{Filename: github.String("elsewhere/moved.tf"), PreviousFilename: github.String("previous/file.tf"), Status: github.String("renamed")},
+				{Filename: github.String("stacks/peer/main.tf"), Status: github.String("modified")},
+				{Filename: github.String("stacks/release-root/main.tf"), Status: github.String("modified")},
 			}
+			if test.reverse {
+				slices.Reverse(files)
+			}
+			pr.ChangedFiles = github.Int(len(files))
 			transport := scopeTestTransport(t, h.headSha, config, files, h.respond)
 			h.provider = utils.DiggerGithubClientMockProvider{MockedHTTPClient: &http.Client{Transport: transport}}
 			trigger := "pull_request_plan"
@@ -179,31 +214,32 @@ func TestPlanContextScopeInputFailures(t *testing.T) {
 }
 
 func TestPlanContextConvergingDependencyScope(t *testing.T) {
-	const cfg = `projects:
-- {name: alpha, dir: alpha}
-- {name: beta, dir: beta}
-- {name: child, dir: child, depends_on: [beta]}
-- {name: shared, dir: shared, depends_on: [alpha, beta, child]}
-- {name: other, dir: other}
-`
+	projects := []string{
+		"- {name: alpha, dir: alpha}",
+		"- {name: beta, dir: beta}",
+		"- {name: child, dir: child, depends_on: [beta]}",
+		"- {name: shared, dir: shared, depends_on: [alpha, beta, child]}",
+		"- {name: grandchild, dir: grandchild, depends_on: [child]}",
+		"- {name: other, dir: other}",
+	}
 	repo, pr := scopeTestPR(staleSha)
 	for _, tt := range []struct {
-		files     []string
-		selector  string
-		want      []string
-		ambiguous bool
+		files    []string
+		selector string
+		want     []string
 	}{
-		{[]string{"alpha/x"}, "", []string{"alpha", "shared"}, false},
-		{[]string{"other/x"}, "", []string{"other"}, false},
-		{[]string{"alpha/x", "beta/x"}, "", nil, true},
-		{[]string{"alpha/x", "beta/x"}, "shared", []string{"shared"}, false},
+		{[]string{"alpha/x"}, "", []string{"alpha", "shared"}},
+		{[]string{"other/x"}, "", []string{"other"}},
+		{[]string{"alpha/x", "beta/x"}, "", []string{"alpha", "beta", "child", "grandchild", "shared"}},
+		{[]string{"alpha/x", "beta/x"}, "shared", []string{"shared"}},
 	} {
-		got, err := planScopeFromConfig(context.Background(), []byte(cfg), tt.files, repo, pr, "comment_plan", "", tt.selector, nil)
-		if tt.ambiguous {
-			require.EqualError(t, err, "indeterminate_dependencies")
-			continue
+		for range 2 {
+			config := []byte("projects:\n" + strings.Join(projects, "\n"))
+			got, err := planScopeFromConfig(t.Context(), config, tt.files, repo, pr, "comment_plan", "", tt.selector, nil)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got.Projects)
+			slices.Reverse(projects)
+			slices.Reverse(tt.files)
 		}
-		require.NoError(t, err)
-		require.Equal(t, tt.want, got.Projects)
 	}
 }
