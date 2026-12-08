@@ -181,6 +181,17 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		"configLength", len(diggerYmlStr),
 	)
 
+	// Opening as a draft and marking it ready are separate events. A delayed
+	// delivery of the original open must not borrow the later Ready state.
+	if action == "opened" && payload.PullRequest.GetDraft() && !config.AllowDraftPRs {
+		slog.Info("Ignoring PR opened as draft", "repoFullName", repoFullName,
+			"prNumber", prNumber, "eventCommitSha", payload.PullRequest.Head.GetSHA())
+		if os.Getenv("DIGGER_REPORT_BEFORE_LOADING_CONFIG") == "1" {
+			commentReporterManager.UpdateComment(":information_source: This PR was opened as a draft. Digger plans it when it is marked ready for review.")
+		}
+		return nil
+	}
+
 	// ConvertGithubPullRequestEventToJobs would build no jobs for this, but
 	// returning now skips impacted-project detection and the check updates
 	// that follow an empty job list.

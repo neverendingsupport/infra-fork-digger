@@ -15,6 +15,7 @@ import (
 	"github.com/diggerhq/digger/backend/ci_backends"
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/backend/utils"
+	"github.com/diggerhq/digger/libs/scheduler"
 	"github.com/diggerhq/digger/libs/spec"
 	"github.com/google/go-github/v61/github"
 	"github.com/stretchr/testify/require"
@@ -58,9 +59,14 @@ type pullRequestHeadHarness struct {
 }
 
 func newPullRequestHeadHarness(t *testing.T) *pullRequestHeadHarness {
+	config := "projects:\n- name: dev\n  dir: dev\n  workflow: default\n- name: prod\n  dir: dev\n  workflow: default\n  depends_on: [dev]\n"
+	return newPullRequestHeadHarnessWithConfig(t, config)
+}
+
+func newPullRequestHeadHarnessWithConfig(t *testing.T, config string) *pullRequestHeadHarness {
+	t.Helper()
 	t.Setenv("SEGMENT_API_KEY", "")
 	t.Setenv("DIGGER_CONFIG_REPO_CACHE_ENABLED", "0")
-	config := "projects:\n- name: dev\n  dir: dev\n  workflow: default\n- name: prod\n  dir: dev\n  workflow: default\n  depends_on: [dev]\n"
 	h := &pullRequestHeadHarness{t: t, ci: &recordingCI{}}
 	h.cloneURL, h.headSha = commandPipelineCheckout(t, config)
 	db, org, _ := commandPipelineDBFor(t, "owner/repo", 77)
@@ -114,13 +120,20 @@ func (h *pullRequestHeadHarness) respond(r *http.Request) (*http.Response, error
 
 // send delivers an event whose payload carries the given head and draft state.
 func (h *pullRequestHeadHarness) send(action string, payloadSha string, payloadDraft bool) {
-	event := &github.PullRequestEvent{
+	require.NoError(h.t, handlePullRequestEvent(h.provider, h.event(action, payloadSha, payloadDraft), h.ci, 1))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.Zero(h.t, background.Wait(ctx))
+}
+
+func (h *pullRequestHeadHarness) event(action, payloadSha string, payloadDraft bool) *github.PullRequestEvent {
+	return &github.PullRequestEvent{
 		Action: github.String(action),
 		PullRequest: &github.PullRequest{
-			Number: github.Int(2),
-			Draft:  github.Bool(payloadDraft),
-			Head:   &github.PullRequestBranch{Ref: github.String("feature"), SHA: github.String(payloadSha)},
-			Base:   &github.PullRequestBranch{Ref: github.String("main")},
+			ID: github.Int64(22), Number: github.Int(2),
+			Draft: github.Bool(payloadDraft),
+			Head:  &github.PullRequestBranch{Ref: github.String("feature"), SHA: github.String(payloadSha)},
+			Base:  &github.PullRequestBranch{Ref: github.String("main")},
 		},
 		Repo: &github.Repository{
 			Name: github.String("repo"), FullName: github.String("owner/repo"), Owner: &github.User{Login: github.String("owner")},
@@ -129,10 +142,6 @@ func (h *pullRequestHeadHarness) send(action string, payloadSha string, payloadD
 		Installation: &github.Installation{ID: github.Int64(77)},
 		Sender:       &github.User{Login: github.String("dev")},
 	}
-	require.NoError(h.t, handlePullRequestEvent(h.provider, event, h.ci, 1))
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	require.Zero(h.t, background.Wait(ctx))
 }
 
 func TestPullRequestEventPlansCurrentHead(t *testing.T) {
@@ -187,4 +196,68 @@ func TestPullRequestEventUnlocksWhenHeadMovesDuringConfigLoad(t *testing.T) {
 	require.NoError(t, models.DB.GormDB.Find(&locks).Error)
 	require.Empty(t, locks, "the push's event won't release a draft's locks, so this one must")
 	require.Empty(t, h.ci.runs)
+}
+
+func TestSignedDraftOpenKeepsItsOriginalState(t *testing.T) {
+	const project = "pr_locks: true\nprojects:\n- name: dev\n  dir: dev\n"
+	for _, order := range []string{"draft_first", "ready_first"} {
+		t.Run(order, func(t *testing.T) {
+			h := newPullRequestHeadHarnessWithConfig(t, project)
+			opened := h.event("opened", h.headSha, true)
+			ready := h.event("ready_for_review", h.headSha, false)
+			send := func(event *github.PullRequestEvent) {
+				provider := webhookCredentialsProvider{DiggerGithubClientMockProvider: h.provider, webhookSecret: "sandbox-test"}
+				controller := DiggerController{GithubClientProvider: provider, CiBackendProvider: h.ci}
+				sendRejectionWebhook(t, provider.webhookSecret, controller, "pull_request", "1", event)
+				waitRejectionWebhook(t)
+			}
+			db := models.DB
+			if order == "draft_first" {
+				h.draft = true
+				send(opened)
+				require.Empty(t, h.ci.runs)
+				locks, err := db.GetLocksForOrg(h.orgID)
+				require.NoError(t, err)
+				require.Empty(t, locks)
+				h.draft = false
+			}
+			send(ready)
+			require.Len(t, h.ci.runs, 1)
+			require.Equal(t, h.headSha, h.ci.runs[0].Job.Commit)
+			locks, err := db.GetLocksForOrg(h.orgID)
+			require.NoError(t, err)
+			require.Len(t, locks, 1)
+			require.Equal(t, "owner/repo#dev", locks[0].Resource)
+			var batch models.DiggerBatch
+			var job models.DiggerJob
+			require.NoError(t, db.GormDB.First(&batch).Error)
+			require.NoError(t, db.GormDB.First(&job).Error)
+			require.NoError(t, db.GormDB.Model(&batch).Update("status", scheduler.BatchJobSucceeded).Error)
+			require.NoError(t, db.GormDB.Model(&job).Update("status", scheduler.DiggerJobSucceeded).Error)
+			require.NoError(t, db.DeleteAllLocksAcquiredByPR(2, "owner/repo", h.orgID))
+			send(opened)
+			locks, err = db.GetLocksForOrg(h.orgID)
+			require.NoError(t, err)
+			require.Empty(t, locks, "late draft-open reacquired the released project")
+			for _, model := range []any{&models.DiggerBatch{}, &models.DiggerJob{}} {
+				var count int64
+				require.NoError(t, db.GormDB.Model(model).Count(&count).Error)
+				require.EqualValues(t, 1, count)
+			}
+			require.Len(t, h.ci.runs, 1)
+		})
+	}
+}
+
+func TestOrdinaryOpenAndEnabledDraftOpenStillPlan(t *testing.T) {
+	for _, draft := range []bool{false, true} {
+		t.Run(fmt.Sprintf("draft_%t", draft), func(t *testing.T) {
+			config := fmt.Sprintf("allow_draft_prs: %t\nprojects:\n- name: dev\n  dir: dev\n", draft)
+			h := newPullRequestHeadHarnessWithConfig(t, config)
+			h.draft = draft
+			h.send("opened", h.headSha, draft)
+			require.Len(t, h.ci.runs, 1)
+			require.Equal(t, h.headSha, h.ci.runs[0].Job.Commit)
+		})
+	}
 }
