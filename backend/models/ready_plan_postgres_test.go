@@ -106,6 +106,7 @@ func TestReadyHistoricalDrainIsIndependentAndImmutablePostgres(t *testing.T) {
 	db := commandOriginPostgresDB(t, true)
 	drain := ReadyHistoricalDrain{RepositoryID: 71, AppID: 3, InstallationID: 23, FullName: "owner/repo",
 		WriterRevision: strings.Repeat("a", 40), DrainedAt: time.Now().UTC().Add(-time.Second).Truncate(time.Second), SHA256: strings.Repeat("d", 64)}
+	drain.ClosedBefore = drain.DrainedAt.Add(-time.Second)
 	require.NoError(t, db.InstallReadyHistoricalDrain(t.Context(), drain))
 	require.NoError(t, db.InstallReadyHistoricalDrain(t.Context(), drain))
 	stored, err := db.ReadReadyHistoricalDrain(t.Context(), drain.FullName, drain.AppID, drain.InstallationID)
@@ -116,6 +117,9 @@ func TestReadyHistoricalDrainIsIndependentAndImmutablePostgres(t *testing.T) {
 	require.Nil(t, other)
 	changed := drain
 	changed.SHA256 = strings.Repeat("e", 64)
+	require.Error(t, db.InstallReadyHistoricalDrain(t.Context(), changed))
+	changed = drain
+	changed.ClosedBefore = drain.DrainedAt
 	require.Error(t, db.InstallReadyHistoricalDrain(t.Context(), changed))
 	require.Error(t, db.GormDB.Exec("DELETE FROM public.ready_historical_drains").Error)
 	cutover, err := db.ReadyPlanCutover(t.Context())
