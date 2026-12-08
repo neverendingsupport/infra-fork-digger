@@ -172,16 +172,20 @@ func (p *readyPipeline) deliver(t *testing.T, delivery string, signed bool) {
 
 func (p *readyPipeline) read(t *testing.T, id int, org, head string, wantStatus int) map[string]any {
 	t.Helper()
+	const token = "ready-reader-fixture"
+	t.Setenv("DIGGER_INTERNAL_SECRET", token)
 	router := gin.New()
-	api := router.Group("/api/repos", func(c *gin.Context) {
-		c.Set(middleware.ORGANISATION_ID_KEY, org)
-		c.Set(middleware.ORGANISATION_SOURCE_KEY, "test")
-	})
+	api := router.Group("/api/repos", middleware.InternalApiAuth(), middleware.HeadersApiAuth())
 	p.controller.RegisterReadyOutcomeAPI(api, strings.Repeat("c", 40))
 	w := httptest.NewRecorder()
 	path := fmt.Sprintf("/api/repos/%d/pulls/%d/ready-outcomes/%d?head_sha=%s&installation_id=%d",
 		p.repo.ID, p.event.GetPullRequest().GetNumber(), id, head, p.event.GetInstallation().GetID())
-	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("DIGGER_ORG_ID", org)
+	request.Header.Set("DIGGER_ORG_SOURCE", "test")
+	request.Header.Set("DIGGER_USER_ID", "ready-reader")
+	router.ServeHTTP(w, request)
 	require.Equal(t, wantStatus, w.Code, w.Body.String())
 	require.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 	var body map[string]any

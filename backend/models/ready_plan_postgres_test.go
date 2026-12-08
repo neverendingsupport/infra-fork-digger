@@ -121,6 +121,10 @@ func TestReadyHistoricalDrainIsIndependentAndImmutablePostgres(t *testing.T) {
 	changed = drain
 	changed.ClosedBefore = drain.DrainedAt
 	require.Error(t, db.InstallReadyHistoricalDrain(t.Context(), changed))
+	stoppedHandoff := drain
+	stoppedHandoff.InstallationID++
+	stoppedHandoff.ClosedBefore = stoppedHandoff.DrainedAt
+	require.NoError(t, db.InstallReadyHistoricalDrain(t.Context(), stoppedHandoff))
 	require.Error(t, db.GormDB.Exec("DELETE FROM public.ready_historical_drains").Error)
 	cutover, err := db.ReadyPlanCutover(t.Context())
 	require.NoError(t, err)
