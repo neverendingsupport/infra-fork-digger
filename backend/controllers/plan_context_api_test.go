@@ -84,6 +84,7 @@ type planContextAPITestGitHub struct {
 	uninstalledPublic bool
 	installedPublic   bool
 	installationApp   int64
+	installedAt       *github.Timestamp
 	reboundApp        bool
 	prMutator         func(int, *github.Repository, *github.PullRequest)
 	commentResponse   func(*http.Request) *github.IssueComment
@@ -161,7 +162,8 @@ func (s *planContextAPITestGitHub) start(t *testing.T) utils.GithubClientProvide
 			}
 			resp, err = scopeTestResponse(req, http.StatusOK, github.Installation{
 				ID: github.Int64(planContextAPITestInstallation), AppID: github.Int64(app),
-				Account: &github.User{ID: github.Int64(planContextAPITestAccount), Login: github.String("owner")},
+				Account:   &github.User{ID: github.Int64(planContextAPITestAccount), Login: github.String("owner")},
+				CreatedAt: s.installedAt,
 			})
 		case "POST /app/installations/29/access_tokens":
 			resp, err = scopeTestResponse(req, http.StatusCreated, gin.H{

@@ -189,6 +189,8 @@ The provider deployment owner runs the migration on a separate management instan
 
 ### Fence a source
 
+Before submitting a source, the provider migration owner verifies which backend received commands for that repository when the comment was created. For an installation limited to selected repositories, check historical membership, for example in the organisation audit log. A repository can join an existing installation later. If routing is uncertain, keep the source on hold. Each backend accounts for its own work, including any earlier provider that handled the repository.
+
 Use the inventory's original repository ID, App and installation, exact creation time and SHA-256 of the original comment bytes. The route takes Digger's internal repository ID, the PR number and the GitHub comment ID.
 
 ```http
@@ -209,7 +211,7 @@ Content-Type: application/json
 }
 ```
 
-Digger reads the installation, merged PR and original comment from GitHub. An edit, a different PR or installation, an unsupported command, or a comment created after the merge fails verification. Only creations strictly before the database's plan-rejection capture epoch qualify. Newer lock rejections use the version 2 receipt.
+Digger reads the installation, merged PR and original comment from GitHub. GitHub must report that the installation was created at or before the comment. If that time is missing or falls after the comment, the POST returns 404 before recording a fence. An edit, a different PR or installation, an unsupported command, or a comment created after the merge fails verification. Only creations strictly before the database's plan-rejection capture epoch qualify. Newer lock rejections use the version 2 receipt.
 
 The installation and repository must still belong to the caller's organisation when Digger fences the comment. The ordinary admission row and any captured origin for this source take precedence, including an unsealed batch or a handler that stopped after admission. When either has already won, the POST returns 409. Continue to follow those batches through the source-scoped GET. A prior admission without a surviving origin needs provider investigation.
 
