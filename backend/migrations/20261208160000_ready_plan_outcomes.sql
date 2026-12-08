@@ -35,7 +35,8 @@ CREATE TABLE public.ready_plan_attempts (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     CHECK (
-        (state = 'pending' AND lock_holder_pr IS NULL AND conflicting_project IS NULL AND batch_id IS NULL)
+        (state = 'pending' AND lock_holder_pr IS NULL AND conflicting_project IS NULL
+            AND (batch_id IS NULL OR (projects IS NOT NULL AND config_sha IS NOT NULL AND config_digest IS NOT NULL)))
         OR (state = 'rejected_lock' AND lock_holder_pr IS NOT NULL AND conflicting_project IS NOT NULL
             AND projects IS NOT NULL AND projects ? conflicting_project
             AND config_sha IS NOT NULL AND config_digest IS NOT NULL AND batch_id IS NULL)
@@ -53,6 +54,7 @@ BEGIN
         RAISE EXCEPTION 'Ready plan ownership is permanent';
     END IF;
     IF OLD.state <> 'pending'
+        OR (OLD.batch_id IS NOT NULL AND NEW.batch_id IS DISTINCT FROM OLD.batch_id)
         OR (to_jsonb(NEW) - ARRAY['config_sha','config_digest','projects','lock_holder_pr','conflicting_project','batch_id','state','updated_at'])
            IS DISTINCT FROM
            (to_jsonb(OLD) - ARRAY['config_sha','config_digest','projects','lock_holder_pr','conflicting_project','batch_id','state','updated_at'])

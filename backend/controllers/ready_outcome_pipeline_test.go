@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"github.com/google/go-github/v61/github"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type readyPipelineCI struct {
@@ -59,9 +61,16 @@ type readyPipeline struct {
 	checks     int
 	event      github.PullRequestEvent
 	timeline   string
+	onFileRead func()
+	onCheckRun func()
 }
 
 func newReadyPipeline(t *testing.T) *readyPipeline {
+	const config = "pr_locks: true\nallow_draft_prs: false\nprojects:\n- name: first\n  dir: dev\n  workflow: default\n- name: held\n  dir: dev\n  workflow: default\n"
+	return newReadyPipelineWithConfig(t, config)
+}
+
+func newReadyPipelineWithConfig(t *testing.T, config string) *readyPipeline {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	t.Setenv("SEGMENT_API_KEY", "")
@@ -69,7 +78,6 @@ func newReadyPipeline(t *testing.T) *readyPipeline {
 	t.Setenv("DIGGER_REPORT_BEFORE_LOADING_CONFIG", "0")
 	t.Setenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS", "0")
 	t.Setenv(readyPlanCutoverEnv, "2026-12-08T14:00:00Z")
-	const config = "pr_locks: true\nallow_draft_prs: false\nprojects:\n- name: first\n  dir: dev\n  workflow: default\n- name: held\n  dir: dev\n  workflow: default\n"
 	cloneURL, head := commandPipelineCheckout(t, config)
 	when := time.Date(2026, 12, 8, 14, 30, 0, 0, time.UTC)
 	base := strings.Repeat("b", 40)
@@ -99,6 +107,9 @@ func newReadyPipeline(t *testing.T) *readyPipeline {
 		case strings.HasSuffix(r.URL.Path, "/pulls/77"):
 			body = `{"number":77,"state":"open"}`
 		case strings.HasSuffix(r.URL.Path, "/pulls/2/files"):
+			if p.onFileRead != nil {
+				p.onFileRead()
+			}
 			body = `[{"filename":"dev/main.tf"}]`
 		case strings.HasSuffix(r.URL.Path, "/pulls/2/merge"):
 			status = http.StatusNotFound
@@ -112,6 +123,9 @@ func newReadyPipeline(t *testing.T) *readyPipeline {
 			body = `{"id":9000}`
 		case strings.HasSuffix(r.URL.Path, "/check-runs"):
 			p.checks++
+			if p.onCheckRun != nil {
+				p.onCheckRun()
+			}
 			body = fmt.Sprintf(`{"id":%d}`, 1000+p.checks)
 		case strings.Contains(r.URL.Path, "/check-runs/"):
 			body = `{"id":1001,"name":"held/plan","status":"in_progress","output":{"title":"Plan","summary":"Running"}}`
@@ -217,6 +231,28 @@ func TestRegisteredReadyOutcomeRejectsAndFencesOnlyOriginalOccurrence(t *testing
 	require.Len(t, p.ci.requested, 2)
 }
 
+func TestRegisteredReadyPreservesLargerConfiguredProjectLimit(t *testing.T) {
+	var config strings.Builder
+	config.WriteString("pr_locks: true\nallow_draft_prs: false\nprojects:\n")
+	for i := range models.MaxPlanContextLockResources + 1 {
+		fmt.Fprintf(&config, "- name: project-%04d\n  dir: dev\n  workflow: default\n", i)
+	}
+	p := newReadyPipelineWithConfig(t, config.String())
+	head := p.event.GetPullRequest().GetHead().GetSHA()
+	_, err := p.db.CreateDiggerLock(locking.ProjectLockResource(p.repo.RepoFullName, "project-0000"), 77, p.org.ID)
+	require.NoError(t, err)
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	response := p.read(t, 101, p.org.ExternalId, head, http.StatusOK)
+	require.Equal(t, "rejected_lock", response["state"], "the approved automatic plan reached normal project admission")
+	require.Equal(t, false, response["scope_complete"])
+	require.Equal(t, false, response["terminal_without_dispatch"])
+	require.NotContains(t, response["attempt"], "projects")
+	var actual models.ReadyPlanAttempt
+	require.NoError(t, p.db.GormDB.Take(&actual).Error)
+	require.Len(t, actual.Projects, models.MaxPlanContextLockResources+1)
+	require.Equal(t, "project-0000", *actual.ConflictingProject)
+}
+
 func TestRegisteredReadyCannotClaimAmbiguousSameSecond(t *testing.T) {
 	p := newReadyPipeline(t)
 	at := p.event.GetPullRequest().GetUpdatedAt().Time
@@ -227,6 +263,106 @@ func TestRegisteredReadyCannotClaimAmbiguousSameSecond(t *testing.T) {
 	require.Zero(t, attempts)
 	require.Zero(t, p.checks)
 	require.Empty(t, p.ci.requested)
+}
+
+func TestRegisteredReadyIgnoresUnclaimedEarlierCycleOnSameHead(t *testing.T) {
+	p := newReadyPipeline(t)
+	oldAt := p.event.GetPullRequest().GetUpdatedAt().Time
+	newAt := oldAt.Add(2 * time.Second)
+	p.timeline = readyTimelineWithNewCycle(oldAt, newAt)
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	var attempts int64
+	require.NoError(t, p.db.GormDB.Model(&models.ReadyPlanAttempt{}).Count(&attempts).Error)
+	require.Zero(t, attempts)
+	require.Zero(t, p.checks)
+	require.Empty(t, p.ci.requested)
+
+	p.event.PullRequest.UpdatedAt = &github.Timestamp{Time: newAt}
+	p.deliver(t, "91dc7549-d77d-4418-8da1-bf930c76e2ba", true)
+	current := p.read(t, 104, p.org.ExternalId, p.event.GetPullRequest().GetHead().GetSHA(), http.StatusOK)
+	require.Equal(t, "batch_recorded", current["state"])
+	require.Len(t, p.ci.requested, 2)
+}
+
+func TestRegisteredReadyRechecksOccurrenceBeforeTakingLocks(t *testing.T) {
+	p := newReadyPipeline(t)
+	oldAt := p.event.GetPullRequest().GetUpdatedAt().Time
+	p.onFileRead = func() { p.timeline = readyTimelineWithNewCycle(oldAt, oldAt.Add(2*time.Second)) }
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	old := p.read(t, 101, p.org.ExternalId, p.event.GetPullRequest().GetHead().GetSHA(), http.StatusOK)
+	require.Equal(t, "pending", old["state"])
+	require.Equal(t, false, old["terminal_without_dispatch"])
+	var locks int64
+	require.NoError(t, p.db.GormDB.Model(&models.DiggerLock{}).Count(&locks).Error)
+	require.Zero(t, locks)
+	require.Zero(t, p.checks)
+	require.Empty(t, p.ci.requested)
+}
+
+func TestRegisteredReadyKeepsBatchButDoesNotDispatchSupersededOccurrence(t *testing.T) {
+	p := newReadyPipeline(t)
+	oldAt := p.event.GetPullRequest().GetUpdatedAt().Time
+	p.onCheckRun = func() { p.timeline = readyTimelineWithNewCycle(oldAt, oldAt.Add(2*time.Second)) }
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	old := p.read(t, 101, p.org.ExternalId, p.event.GetPullRequest().GetHead().GetSHA(), http.StatusOK)
+	require.Equal(t, "batch_recorded", old["state"])
+	require.Equal(t, false, old["terminal_without_dispatch"])
+	require.Len(t, old["jobs"], 2)
+	require.Empty(t, p.ci.requested)
+}
+
+func TestRegisteredReadyRollsBackAnUnattributedBatch(t *testing.T) {
+	p := newReadyPipeline(t)
+	head := p.event.GetPullRequest().GetHead().GetSHA()
+	require.NoError(t, p.db.GormDB.Callback().Update().Before("gorm:update").Register("test:ready_attach_interruption", func(tx *gorm.DB) {
+		updates, ok := tx.Statement.Dest.(map[string]any)
+		if _, attach := updates["batch_id"]; tx.Statement.Table == "ready_plan_attempts" && ok && attach {
+			_ = tx.AddError(errors.New("interrupt Ready batch attachment"))
+		}
+	}))
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	pending := p.read(t, 101, p.org.ExternalId, head, http.StatusOK)
+	require.Equal(t, "pending", pending["state"])
+	require.NotContains(t, pending["attempt"], "batch_id")
+	var batches int64
+	require.NoError(t, p.db.GormDB.Model(&models.DiggerBatch{}).Count(&batches).Error)
+	require.Zero(t, batches)
+	require.Empty(t, p.ci.requested)
+}
+
+func TestRegisteredReadyKeepsItsPartialBatchAcrossRedelivery(t *testing.T) {
+	p := newReadyPipeline(t)
+	head := p.event.GetPullRequest().GetHead().GetSHA()
+	jobs := 0
+	require.NoError(t, p.db.GormDB.Callback().Create().Before("gorm:create").Register("test:ready_job_interruption", func(tx *gorm.DB) {
+		if tx.Statement.Table == "digger_jobs" {
+			jobs++
+			if jobs == 2 {
+				_ = tx.AddError(errors.New("interrupt second Ready job"))
+			}
+		}
+	}))
+	p.deliver(t, "781ceb77-193a-4c1c-88bf-594f5be06ad3", true)
+	pending := p.read(t, 101, p.org.ExternalId, head, http.StatusOK)
+	require.Equal(t, "pending", pending["state"])
+	require.Equal(t, false, pending["terminal_without_dispatch"])
+	require.Len(t, pending["jobs"], 1)
+	var batch models.DiggerBatch
+	require.NoError(t, p.db.GormDB.Take(&batch).Error)
+	require.Equal(t, batch.ID.String(), pending["attempt"].(map[string]any)["batch_id"])
+	require.Empty(t, p.ci.requested)
+	p.deliver(t, "91dc7549-d77d-4418-8da1-bf930c76e2ba", true)
+	require.Equal(t, pending, p.read(t, 101, p.org.ExternalId, head, http.StatusOK))
+	require.Equal(t, 2, jobs)
+	require.Empty(t, p.ci.requested)
+}
+
+func readyTimelineWithNewCycle(oldAt, newAt time.Time) string {
+	return fmt.Sprintf(`[
+		{"id":101,"event":"ready_for_review","created_at":%q,"actor":{"id":17}},
+		{"id":103,"event":"convert_to_draft","created_at":%q,"actor":{"id":17}},
+		{"id":104,"event":"ready_for_review","created_at":%q,"actor":{"id":17}}]`,
+		oldAt.Format(time.RFC3339), oldAt.Add(time.Second).Format(time.RFC3339), newAt.Format(time.RFC3339))
 }
 
 func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.T) {
@@ -299,6 +435,7 @@ func TestRegisteredHistoricalReadyReportsPriorWorkWithoutAttribution(t *testing.
 	historical := fenced["historical"].(map[string]any)
 	require.Equal(t, true, historical["future_delivery_fenced"])
 	require.Equal(t, "unknown", historical["prior_execution"])
+	require.Equal(t, float64(241506679), historical["sender_id"])
 	require.Equal(t, mergedHead, historical["merged_head_sha"])
 	work := historical["observed_work"].(map[string]any)
 	require.Len(t, work["batches"], 1)

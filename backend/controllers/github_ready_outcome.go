@@ -22,6 +22,7 @@ const readyPlanCutoverEnv = "DIGGER_READY_OUTCOME_CUTOVER"
 const readyTimelinePageLimit = 10
 
 var readyPlanSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+var errReadyOccurrenceChanged = errors.New("Ready occurrence changed before locking")
 
 func configuredReadyPlanCutover() (time.Time, error) {
 	value := os.Getenv(readyPlanCutoverEnv)
@@ -132,7 +133,7 @@ func resolveReadyPlanAttempt(ctx context.Context, gh utils.GithubClientProvider,
 	if err != nil {
 		return err
 	}
-	eventID, err := correlateReadyEvent(events, attempt)
+	eventID, err := currentReadyEvent(events, attempt)
 	if err != nil {
 		return err
 	}
@@ -154,7 +155,8 @@ func readReadyTimeline(ctx context.Context, client *github.Client, owner, repo s
 			return nil, fmt.Errorf("read Ready timeline: %w", err)
 		}
 		for _, event := range events {
-			if event.GetEvent() == "ready_for_review" {
+			if event.GetEvent() == "ready_for_review" || event.GetEvent() == "convert_to_draft" ||
+				event.GetEvent() == "converted_to_draft" {
 				ready = append(ready, event)
 			}
 		}
@@ -188,8 +190,42 @@ func correlateReadyEvent(events []*github.Timeline, attempt *models.ReadyPlanAtt
 	return match, nil
 }
 
-func confirmReadyPlanSnapshot(client *github.Client, owner, name string, attempt *models.ReadyPlanAttempt) error {
-	ctx, cancel := context.WithTimeout(context.Background(), planContextDeadline)
+func currentReadyEvent(events []*github.Timeline, attempt *models.ReadyPlanAttempt) (int64, error) {
+	eventID, err := correlateReadyEvent(events, attempt)
+	if err != nil {
+		return 0, err
+	}
+	for _, event := range events {
+		if event.GetEvent() == "ready_for_review" && event.GetID() == eventID {
+			continue
+		}
+		at := event.GetCreatedAt().Time
+		if at.IsZero() || !at.Before(attempt.ReadyAt) {
+			return 0, errors.New("the Ready occurrence was superseded or its ordering is unknown")
+		}
+	}
+	return eventID, nil
+}
+
+func confirmCurrentReadyEvent(ctx context.Context, client *github.Client, owner, name string, attempt *models.ReadyPlanAttempt) error {
+	ctx, cancel := context.WithTimeout(ctx, planContextDeadline)
+	defer cancel()
+	events, err := readReadyTimeline(ctx, client, owner, name, attempt.PRNumber)
+	if err != nil {
+		return err
+	}
+	eventID, err := currentReadyEvent(events, attempt)
+	if err != nil {
+		return err
+	}
+	if eventID != attempt.ReadyEventID {
+		return errors.New("the current Ready occurrence differs from the recorded claim")
+	}
+	return nil
+}
+
+func confirmReadyPlanSnapshot(ctx context.Context, client *github.Client, owner, name string, attempt *models.ReadyPlanAttempt) error {
+	ctx, cancel := context.WithTimeout(ctx, planContextDeadline)
 	defer cancel()
 	pr, _, err := client.PullRequests.Get(ctx, owner, name, attempt.PRNumber)
 	if err != nil {
@@ -202,6 +238,21 @@ func confirmReadyPlanSnapshot(client *github.Client, owner, name string, attempt
 		return errors.New("Ready pull request no longer matches the original event")
 	}
 	return nil
+}
+
+func readyLockAdmission(client *github.Client, owner, name string, attempt *models.ReadyPlanAttempt) func(context.Context) error {
+	if attempt == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if err := confirmReadyPlanSnapshot(ctx, client, owner, name, attempt); err != nil {
+			return fmt.Errorf("%w: %v", errReadyOccurrenceChanged, err)
+		}
+		if err := confirmCurrentReadyEvent(ctx, client, owner, name, attempt); err != nil {
+			return fmt.Errorf("%w: %v", errReadyOccurrenceChanged, err)
+		}
+		return nil
+	}
 }
 
 func saveReadyPlanScope(attempt *models.ReadyPlanAttempt, configSHA, config string, impacted []digger_config.Project) error {

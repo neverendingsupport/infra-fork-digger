@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -94,14 +95,24 @@ func (d DiggerController) readReadyOutcome(ctx context.Context, q readyOutcomeRe
 		if attempt.HeadSHA != q.headSHA {
 			return nil, http.StatusConflict, errors.New("ready_outcome_head_changed")
 		}
-		result["state"], result["attempt"] = attempt.State, attempt
-		result["terminal_without_dispatch"] = attempt.State == models.ReadyPlanLockRejected
+		scopeComplete := len(attempt.Projects) > 0 && len(attempt.Projects) <= models.MaxPlanContextLockResources &&
+			!slices.ContainsFunc(attempt.Projects, func(name string) bool { return !models.ValidPlanContextProjectName(name) })
+		result["state"], result["attempt"], result["scope_complete"] = attempt.State, attempt, scopeComplete
+		result["terminal_without_dispatch"] = attempt.State == models.ReadyPlanLockRejected && scopeComplete
+		if !scopeComplete {
+			attempt.Projects, attempt.ConflictingProject = nil, nil
+		}
 		if attempt.BatchID != nil {
-			jobs, err := models.DB.ReadyPlanJobs(ctx, *attempt.BatchID)
-			if err != nil {
-				return nil, http.StatusServiceUnavailable, errors.New("ready_outcome_jobs_unavailable")
+			result["jobs_complete"] = false
+			if scopeComplete {
+				jobs, err := models.DB.ReadyPlanJobs(ctx, *attempt.BatchID)
+				if err != nil && !errors.Is(err, models.ErrPlanContextLockLimit) {
+					return nil, http.StatusServiceUnavailable, errors.New("ready_outcome_jobs_unavailable")
+				}
+				if err == nil {
+					result["jobs"], result["jobs_complete"] = jobs, true
+				}
 			}
-			result["jobs"] = jobs
 		}
 		return result, http.StatusOK, nil
 	}
@@ -131,10 +142,10 @@ func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding m
 		return "", nil, err
 	}
 	for _, event := range events {
-		if event.GetID() == q.eventID {
+		if event.GetEvent() == "ready_for_review" && event.GetID() == q.eventID {
 			at := event.GetCreatedAt().Time
 			if !at.IsZero() && at.Before(cutover) {
-				return d.readHistoricalReady(ctx, binding, q, cutover, at, owner, name)
+				return d.readHistoricalReady(ctx, binding, q, cutover, at, event.GetActor().GetID(), owner, name)
 			}
 			return "unrecorded", nil, nil
 		}
@@ -142,9 +153,9 @@ func (d DiggerController) classifyUnrecordedReady(ctx context.Context, binding m
 	return "occurrence_unverified", nil, nil
 }
 
-func (d DiggerController) readHistoricalReady(ctx context.Context, binding models.PlanContextBinding, q readyOutcomeRequest, cutover, readyAt time.Time, owner, name string) (string, gin.H, error) {
+func (d DiggerController) readHistoricalReady(ctx context.Context, binding models.PlanContextBinding, q readyOutcomeRequest, cutover, readyAt time.Time, senderID int64, owner, name string) (string, gin.H, error) {
 	drainEvidence := os.Getenv(historicalReadyDrainEvidenceEnv)
-	if !historicalReadyDrainEvidenceSHA.MatchString(drainEvidence) || !cutover.Before(time.Now()) {
+	if senderID <= 0 || !historicalReadyDrainEvidenceSHA.MatchString(drainEvidence) || !cutover.Before(time.Now()) {
 		return "historical_unsupported", nil, nil
 	}
 	client, _, err := d.GithubClientProvider.Get(binding.AppID, binding.InstallationID)
@@ -175,7 +186,7 @@ func (d DiggerController) readHistoricalReady(ctx context.Context, binding model
 	}
 	return "historical_closed_head_fenced", gin.H{
 		"github_repository_id": repo.GetID(), "github_pull_request_id": pr.GetID(),
-		"ready_at": readyAt, "merged_at": merged, "closed_at": closed,
+		"ready_at": readyAt, "sender_id": senderID, "merged_at": merged, "closed_at": closed,
 		"requested_old_head_sha": q.headSHA, "merged_head_sha": head,
 		"merge_commit_sha": pr.GetMergeCommitSHA(), "drain_evidence_sha256": drainEvidence,
 		"future_delivery_fenced": true, "prior_execution": "unknown", "observed_work": work,

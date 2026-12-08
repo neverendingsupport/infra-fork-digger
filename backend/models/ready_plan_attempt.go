@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/diggerhq/digger/libs/scheduler"
@@ -91,13 +92,8 @@ func (db *Database) readyPlanWriter(ctx context.Context, attempt *ReadyPlanAttem
 // SetReadyPlanScope saves the configuration and actual projects before locking.
 func (db *Database) SetReadyPlanScope(ctx context.Context, attempt *ReadyPlanAttempt, configSHA, configDigest string, projects []string) error {
 	projects = slices.Compact(slices.Sorted(slices.Values(projects)))
-	if len(projects) == 0 || len(projects) > MaxPlanContextLockResources {
+	if len(projects) == 0 {
 		return ErrPlanContextLockScope
-	}
-	for _, project := range projects {
-		if !ValidPlanContextProjectName(project) {
-			return ErrPlanContextLockScope
-		}
 	}
 	body, err := json.Marshal(projects)
 	if err != nil {
@@ -112,23 +108,29 @@ func (db *Database) SetReadyPlanScope(ctx context.Context, attempt *ReadyPlanAtt
 // RecordReadyPlanRejection is called only after a typed project conflict and
 // rollback of the all-or-nothing repository lock transaction.
 func (db *Database) RecordReadyPlanRejection(ctx context.Context, attempt *ReadyPlanAttempt, project string, holder int) error {
-	result := db.readyPlanWriter(ctx, attempt).Updates(map[string]any{
+	result := db.readyPlanWriter(ctx, attempt).Where("batch_id IS NULL").Updates(map[string]any{
 		"state": ReadyPlanLockRejected, "conflicting_project": project, "lock_holder_pr": holder,
 	})
 	return readyPlanUpdateResult(result)
 }
 
-// RecordReadyPlanBatch binds an exact created batch before dispatch is attempted.
-func (db *Database) RecordReadyPlanBatch(ctx context.Context, attempt *ReadyPlanAttempt, batchID uuid.UUID) error {
-	result := db.readyPlanWriter(ctx, attempt).Where(`
+// attachReadyPlanBatch binds an exact batch in the transaction that creates it.
+func (db *Database) attachReadyPlanBatch(ctx context.Context, attempt *ReadyPlanAttempt, batchID uuid.UUID) error {
+	result := db.readyPlanWriter(ctx, attempt).Where("batch_id IS NULL AND projects IS NOT NULL").Where(`
 		EXISTS (SELECT 1 FROM digger_batches b WHERE b.id = ?
 			AND b.deleted_at IS NULL AND b.repo_full_name = ready_plan_attempts.repo_full_name
 			AND b.pr_number = ready_plan_attempts.pr_number AND b.commit_sha = ready_plan_attempts.head_sha
 			AND b.github_installation_id = ready_plan_attempts.installation_id
 			AND b.vcs = ? AND b.batch_type = ?)`,
 		batchID, DiggerVCSGithub, scheduler.DiggerCommandPlan,
-	).Updates(map[string]any{"batch_id": batchID, "state": ReadyPlanBatchRecorded})
+	).Update("batch_id", batchID)
 	return readyPlanUpdateResult(result)
+}
+
+// FinishReadyPlanBatch marks the attached batch fully prepared for dispatch.
+func (db *Database) FinishReadyPlanBatch(ctx context.Context, attempt *ReadyPlanAttempt, batchID uuid.UUID) error {
+	return readyPlanUpdateResult(db.readyPlanWriter(ctx, attempt).Where("batch_id = ?", batchID).
+		Update("state", ReadyPlanBatchRecorded))
 }
 
 func readyPlanUpdateResult(result *gorm.DB) error {
@@ -158,18 +160,27 @@ func (db *Database) ReadReadyPlanAttempt(ctx context.Context, binding PlanContex
 }
 
 type ReadyPlanJob struct {
-	BatchID     string                    `json:"batch_id,omitempty"`
-	DiggerJobID string                    `json:"job_id"`
-	ProjectName string                    `json:"project"`
-	Status      scheduler.DiggerJobStatus `json:"status"`
+	BatchID            string                    `json:"batch_id,omitempty"`
+	DiggerJobID        string                    `json:"job_id"`
+	ProjectName        string                    `json:"project"`
+	Status             scheduler.DiggerJobStatus `json:"status"`
+	Deleted            bool                      `json:"deleted"`
+	DispatchStartedAt  *time.Time                `json:"dispatch_started_at,omitempty"`
+	WorkflowRunID      int64                     `json:"workflow_run_id,omitempty"`
+	WorkflowRunAttempt int64                     `json:"workflow_run_attempt,omitempty"`
+	RawCheckRunID      *string                   `json:"-" gorm:"column:check_run_id"`
+	ProjectCheckID     int64                     `json:"project_check_id,omitempty" gorm:"-"`
 }
+
+const readyPlanJobColumns = `batch_id, digger_job_id, project_name, status, deleted_at IS NOT NULL AS deleted,
+    workflow_dispatch_started_at AS dispatch_started_at, workflow_run_id, workflow_run_attempt, check_run_id`
 
 // ReadyPlanJobs projects the observed jobs without exposing stored job specs.
 // No job state here proves that a workflow is no longer dispatchable.
 func (db *Database) ReadyPlanJobs(ctx context.Context, batchID uuid.UUID) ([]ReadyPlanJob, error) {
 	jobs := make([]ReadyPlanJob, 0)
 	err := db.GormDB.WithContext(ctx).Model(&DiggerJob{}).
-		Select("digger_job_id", "project_name", "status").Where("batch_id = ?", batchID).
+		Select(readyPlanJobColumns).Where("batch_id = ?", batchID).
 		Order("digger_job_id").Limit(MaxPlanContextLockResources + 1).Scan(&jobs).Error
 	if err != nil {
 		return nil, err
@@ -177,5 +188,17 @@ func (db *Database) ReadyPlanJobs(ctx context.Context, batchID uuid.UUID) ([]Rea
 	if len(jobs) > MaxPlanContextLockResources {
 		return nil, ErrPlanContextLockLimit
 	}
+	normalizeReadyPlanCheckIDs(jobs)
 	return jobs, nil
+}
+
+func normalizeReadyPlanCheckIDs(jobs []ReadyPlanJob) {
+	for i := range jobs {
+		if jobs[i].RawCheckRunID == nil {
+			continue
+		}
+		if id, err := strconv.ParseInt(*jobs[i].RawCheckRunID, 10, 64); err == nil && id > 0 {
+			jobs[i].ProjectCheckID = id
+		}
+	}
 }

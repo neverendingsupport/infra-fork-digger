@@ -4,15 +4,19 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/diggerhq/digger/libs/scheduler"
+
 	"gorm.io/gorm"
 )
 
 const historicalReadyBatchLimit = 20
 
 type HistoricalReadyBatch struct {
-	ID        string `json:"batch_id"`
-	CommitSHA string `json:"commit_sha"`
-	Deleted   bool   `json:"deleted"`
+	ID        string                      `json:"batch_id"`
+	CommitSHA string                      `json:"commit_sha"`
+	BatchType scheduler.DiggerCommand     `json:"batch_type"`
+	Status    scheduler.DiggerBatchStatus `json:"status"`
+	Deleted   bool                        `json:"deleted"`
 }
 
 type HistoricalReadyLock struct {
@@ -48,7 +52,8 @@ func (db *Database) ReadHistoricalReadyWork(ctx context.Context, binding PlanCon
 			return err
 		}
 		if err := tx.Raw(`
-			SELECT CAST(id AS text) AS id, COALESCE(commit_sha, '') AS commit_sha, deleted_at IS NOT NULL AS deleted
+			SELECT CAST(id AS text) AS id, COALESCE(commit_sha, '') AS commit_sha, batch_type, status,
+				deleted_at IS NOT NULL AS deleted
 			FROM digger_batches WHERE repo_full_name = ? AND pr_number = ?
 				AND vcs = ? AND github_installation_id = ?
 			ORDER BY id LIMIT ?`,
@@ -65,7 +70,7 @@ func (db *Database) ReadHistoricalReadyWork(ctx context.Context, binding PlanCon
 			for _, batch := range work.Batches {
 				ids = append(ids, batch.ID)
 			}
-			if err := tx.Unscoped().Model(&DiggerJob{}).Select("batch_id", "digger_job_id", "project_name", "status").
+			if err := tx.Unscoped().Model(&DiggerJob{}).Select(readyPlanJobColumns).
 				Where("batch_id IN ?", ids).Order("batch_id, digger_job_id").Limit(MaxPlanContextLockResources + 1).
 				Scan(&work.Jobs).Error; err != nil {
 				return err
@@ -74,6 +79,7 @@ func (db *Database) ReadHistoricalReadyWork(ctx context.Context, binding PlanCon
 				work.Jobs = work.Jobs[:MaxPlanContextLockResources]
 				work.WithinInventoryLimits = false
 			}
+			normalizeReadyPlanCheckIDs(work.Jobs)
 		}
 		if err := tx.Raw(`
 			SELECT id, resource FROM digger_locks

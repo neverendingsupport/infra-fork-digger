@@ -110,7 +110,7 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 	}
 
 	if ready != nil {
-		if err := confirmReadyPlanSnapshot(ghService.Client, repoOwner, repoName, ready); err != nil {
+		if err := confirmReadyPlanSnapshot(context.Background(), ghService.Client, repoOwner, repoName, ready); err != nil {
 			return err
 		}
 	}
@@ -380,16 +380,17 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		if *diggerCommand != scheduler.DiggerCommandPlan {
 			return errors.New("Ready outcome writer expected a plan")
 		}
-		if err := confirmReadyPlanSnapshot(ghService.Client, repoOwner, repoName, ready); err != nil {
-			return err
-		}
 		if err := saveReadyPlanScope(ready, *configSha, diggerYmlStr, impactedProjects); err != nil {
 			return fmt.Errorf("record Ready plan scope: %w", err)
 		}
 	}
 
 	// perform locking/unlocking in backend
-	if err := locking2.PerformPRLockingAction(config, organisationId, ghService, repoFullName, prNumber, impactedProjects, *diggerCommand); err != nil {
+	if err := locking2.PerformPRLockingActionWithCheck(config, organisationId, ghService, repoFullName, prNumber,
+		impactedProjects, *diggerCommand, readyLockAdmission(ghService.Client, repoOwner, repoName, ready)); err != nil {
+		if errors.Is(err, errReadyOccurrenceChanged) {
+			return err
+		}
 		var conflict locking.ProjectLockConflict
 		if ready != nil && errors.As(err, &conflict) && conflict.Namespace == repoFullName {
 			if recordErr := models.DB.RecordReadyPlanRejection(context.Background(), ready, conflict.Project, conflict.Holder); recordErr != nil {
@@ -586,7 +587,7 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		impactedJobsMap[job.ProjectName] = jobsSlice[i]
 	}
 
-	batchId, _, err := utils.ConvertJobsToDiggerJobs(*diggerCommand, reporterType, models.DiggerVCSGithub, organisationId, impactedJobsMap, impactedProjectsMap, projectsGraph, installationId, branch, prNumber, repoOwner, repoName, repoFullName, commitSha, &commentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobsCheckRunIdsMap, nil)
+	batchId, _, err := utils.ConvertJobsToDiggerJobs(*diggerCommand, reporterType, models.DiggerVCSGithub, organisationId, impactedJobsMap, impactedProjectsMap, projectsGraph, installationId, branch, prNumber, repoOwner, repoName, repoFullName, commitSha, &commentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobsCheckRunIdsMap, nil, ready)
 	if err != nil {
 		slog.Error("Error converting jobs to Digger jobs",
 			"prNumber", prNumber,
@@ -600,8 +601,8 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		if batchId == nil {
 			return errors.New("Ready plan batch identity missing")
 		}
-		if err := models.DB.RecordReadyPlanBatch(context.Background(), ready, *batchId); err != nil {
-			return fmt.Errorf("record Ready plan batch: %w", err)
+		if err := models.DB.FinishReadyPlanBatch(context.Background(), ready, *batchId); err != nil {
+			return fmt.Errorf("finish Ready plan batch: %w", err)
 		}
 	}
 
@@ -684,6 +685,14 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		segment.Track(*org, repoOwner, vcsActorId, "github", "pull_request_ERROR", map[string]string{"error": err.Error()})
 		commentReporterManager.UpdateComment(fmt.Sprintf(":x: GetCiBackend error: %v", err))
 		return fmt.Errorf("error fetching ci backed %v", err)
+	}
+
+	if ready != nil {
+		if err := readyLockAdmission(ghService.Client, repoOwner, repoName, ready)(context.Background()); err != nil {
+			slog.Info("Skipping workflow dispatch for changed Ready occurrence", "readyEventId", ready.ReadyEventID,
+				"prNumber", prNumber, "batchId", batchId, "error", err)
+			return nil
+		}
 	}
 
 	slog.Info("Triggering Digger jobs",
