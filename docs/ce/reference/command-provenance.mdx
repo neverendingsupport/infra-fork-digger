@@ -268,6 +268,14 @@ WHERE batch_id = :'batch_id' AND digger_job_id = :'job_id';
 
 A non-null `workflow_dispatch_started_at` means the backend consumed permission to send, even if the last status says `created`. It does not prove GitHub accepted the request. Correlate the job ID with the backend's `Workflow dispatch response unavailable; retaining claim` log and GitHub Actions. A null value on a legacy job does not prove it was never sent. This lookup does not reset the claim.
 
+### Protected sandbox dispatch
+
+On the isolated sandbox backend, set `DIGGER_SANDBOX_PROTECTED_WORKFLOW_BLOB` to the reviewed Git blob SHA of `.github/workflows/protected-sandbox.yml`. This applies to `neverendingsupport/infra-digger-sandbox` under Digger App installation `171074811`. The dispatcher verifies the repository ID, protected `main` and workflow blob before it sends a comment-originated plan or apply for either canary project.
+
+Digger stores the protected workflow commit and a digest of the exact job input before sending. GitHub's 2026-03-10 API returns the run ID, which Digger stores on the same job. The protected workflow checks that binding with its own job token before it verifies the PR head and fixture tree. The run loads the workflow from `main`. The Digger job still plans or applies the separate immutable PR commit. [GitHub workflow dispatch API](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)
+
+The first attempt of the recorded run is eligible to request sandbox credentials. If dispatch succeeds but the response is lost, the binding stays pending and the workflow cannot proceed. The dispatch claim still prevents a second send. The sandbox proof includes the workflow ref, workflow commit, job commit, run ID and attempt.
+
 ## Failed prerequisites
 
 When a prerequisite fails, the backend retires its descendants that have positive evidence of never dispatching. It uses the batch's persisted dependency edges, including chains through an intermediate job that is already running. It does not load a newer PR configuration or borrow the outcome of a later command.

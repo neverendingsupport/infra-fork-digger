@@ -210,6 +210,8 @@ func Bootstrap(templates embed.FS, diggerController controllers.DiggerController
 
 	authorized.GET("/repos/:repo/projects/:projectName/runs", controllers.RunHistoryForProject)
 
+	authorized.GET("/sandbox/protected-dispatch/:jobId", middleware.AccessLevel(models.CliJobAccessType), controllers.VerifySandboxWorkflowDispatch)
+
 	authorized.POST("/repos/:repo/projects/:projectName/jobs/:jobId/set-status", middleware.AccessLevel(models.CliJobAccessType, models.AdminPolicyType), diggerController.SetJobStatusForProject)
 
 	authorized.GET("/repos/:repo/projects", controllers.FindProjectsForRepo)
