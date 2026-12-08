@@ -30,8 +30,12 @@ var historicalRecoveryPlan = regexp.MustCompile(`^digger plan\n\n<!-- infrabot:d
 var historicalBundlePlan = regexp.MustCompile(`^digger plan\n\n<!-- infrabot:bundle-plan:` +
 	markerUUID + `:[0-9a-f]{40}:` + markerUUID + ` -->$`)
 
+// Keep repeated selectors confined to the historical retirement verifier.
+var historicalMultiProjectPlan = regexp.MustCompile(`^\s*(?i:digger plan)(?:[ 	]+-p[ 	]+[a-zA-Z0-9_.-]+){2,}\s*$`)
+
 func historicalPlanBody(body string) bool {
-	return qualifiedPlan.MatchString(body) || historicalRecoveryPlan.MatchString(body) || historicalBundlePlan.MatchString(body)
+	return qualifiedPlan.MatchString(body) || historicalMultiProjectPlan.MatchString(body) ||
+		historicalRecoveryPlan.MatchString(body) || historicalBundlePlan.MatchString(body)
 }
 
 type mergedPlanRequest struct {

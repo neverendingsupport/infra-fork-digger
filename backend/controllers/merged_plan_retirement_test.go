@@ -29,8 +29,10 @@ import (
 const historicalPlanTestBody = "digger plan\n\n<!-- infrabot:digger-plan-recovery claim=3c7e9be1-fcb2-4e33-acdf-e167d28da631 blocker=17 trigger-comment=127 head=1111111111111111111111111111111111111111 -->"
 const bundlePlanTestBody = "digger plan\n\n<!-- infrabot:bundle-plan:cb5971d9-ce59-46f6-b8c8-76522bfc2e67:1111111111111111111111111111111111111111:3c7e9be1-fcb2-4e33-acdf-e167d28da631 -->"
 
+const multiProjectPlanTestBody = "digger plan -p a -p b"
+
 func TestHistoricalPlanBody(t *testing.T) {
-	for _, body := range []string{"digger plan", "digger plan -p dev", historicalPlanTestBody, bundlePlanTestBody} {
+	for _, body := range []string{"digger plan", "digger plan -p dev", multiProjectPlanTestBody, "DIGGER PLAN -p team.Dev -p team-test -p prod_1", historicalPlanTestBody, bundlePlanTestBody} {
 		require.True(t, historicalPlanBody(body))
 		cmd, err := scheduler.GetCommandFromComment(body)
 		require.NoError(t, err)
@@ -41,6 +43,14 @@ func TestHistoricalPlanBody(t *testing.T) {
 		strings.Replace(historicalPlanTestBody, "3c7e9be1", "bogus", 1), strings.Replace(historicalPlanTestBody, "trigger-comment=127", "trigger-comment=0", 1),
 		strings.Replace(historicalPlanTestBody, "head=", "unknown=", 1), "digger plan\n\n<!-- other -->",
 		bundlePlanTestBody + "\ndigger apply",
+		multiProjectPlanTestBody + " trailing",
+		multiProjectPlanTestBody + "\n---",
+		multiProjectPlanTestBody + "\ndigger apply",
+		multiProjectPlanTestBody + " -d dev",
+		multiProjectPlanTestBody + " --force",
+		multiProjectPlanTestBody + " -p",
+		"digger plan -p a -P b",
+		"digger plan -p a\n-p b",
 		strings.Replace(bundlePlanTestBody, "digger plan", "digger plan -p dev", 1),
 		strings.Replace(bundlePlanTestBody, "cb5971d9", "bogus", 1),
 		strings.Replace(bundlePlanTestBody, "11111111", "ABCDEFGH", 1),
@@ -52,6 +62,9 @@ func TestHistoricalPlanBody(t *testing.T) {
 }
 
 func TestMergedPlanRetirementAuthenticatedAPI(t *testing.T) {
+	t.Run("multiple_projects", func(t *testing.T) {
+		testMergedPlanRetirementAuthenticatedAPI(t, "digger plan -p a -p b -p c")
+	})
 	t.Run("recovery_plan", func(t *testing.T) {
 		testMergedPlanRetirementAuthenticatedAPI(t, historicalPlanTestBody)
 	})
