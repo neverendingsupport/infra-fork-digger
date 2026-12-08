@@ -42,7 +42,7 @@ func VerifySandboxWorkflowDispatch(c *gin.Context) {
 	if batch == nil || batch.RepoFullName != config.SandboxWorkflowRepository ||
 		batch.GithubInstallationId != config.SandboxWorkflowInstallation ||
 		job.WorkflowDispatchStartedAt == nil || job.DependencyRetiredAt != nil ||
-		job.ProtectedWorkflowCommit == "" || job.ProtectedWorkflowCommit != commit ||
+		job.ProtectedWorkflowCommit == "" || job.ProtectedWorkflowCommit != commit || job.ProtectedWorkflowBlob != blob ||
 		subtle.ConstantTimeCompare([]byte(job.ProtectedWorkflowSpecDigest), []byte(digest)) != 1 ||
 		!jobTokenMatchesJob(c.GetString(middleware.JOB_TOKEN_KEY), job) {
 		c.Status(http.StatusForbidden)

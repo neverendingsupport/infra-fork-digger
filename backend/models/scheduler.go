@@ -98,6 +98,7 @@ type DiggerJob struct {
 	WorkflowRunAttempt int64
 	// The sandbox runner checks this binding before it requests credentials.
 	ProtectedWorkflowCommit     string `gorm:"not null;default:'';<-:false"`
+	ProtectedWorkflowBlob       string `gorm:"not null;default:'';<-:false"`
 	ProtectedWorkflowSpecDigest string `gorm:"not null;default:'';<-:false"`
 	ProtectedWorkflowRunID      int64  `gorm:"not null;default:0;<-:false"`
 	// Written by dispatch claims and runner observations. Stale whole-row saves

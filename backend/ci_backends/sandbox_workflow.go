@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,7 +27,25 @@ func sandboxWorkflowBlob(job spec.Spec) (string, error) {
 		!strings.EqualFold(job.VCS.RepoOwner+"/"+job.VCS.RepoName, config.SandboxWorkflowRepository) {
 		return "", nil
 	}
-	return config.SandboxWorkflowBlob()
+	dir := path.Clean(job.Job.ProjectDir)
+	project := strings.TrimPrefix(dir, "projects/")
+	canary := config.IsSandboxWorkflowProject(job.Job.ProjectName) ||
+		(dir != project && config.IsSandboxWorkflowProject(project)) ||
+		strings.HasPrefix(job.Job.Branch, config.SandboxWorkflowBranchPrefix)
+	if canary {
+		blob, err := config.SandboxWorkflowBlob()
+		if err == nil && blob == "" {
+			err = errors.New("protected sandbox workflow requires a review pin")
+		}
+		return blob, err
+	}
+
+	// Existing sandbox projects use the legacy file. Other names or numeric
+	// IDs must not dispatch the dedicated workflow from a PR branch.
+	if job.VCS.WorkflowFile != config.SandboxLegacyWorkflowFile {
+		return "", errors.New("ordinary sandbox jobs must use the legacy workflow")
+	}
+	return "", nil
 }
 
 func (g GithubActionCi) triggerSandboxWorkflow(ctx context.Context, job spec.Spec, runName, reviewedBlob string) error {
@@ -72,7 +91,7 @@ func (g GithubActionCi) triggerSandboxWorkflow(ctx context.Context, job spec.Spe
 		return fmt.Errorf("serialize protected dispatch job: %w", err)
 	}
 	digest := sha256.Sum256(body)
-	if err := models.DB.PrepareSandboxWorkflowDispatch(ctx, stored.ID, workflowCommit, hex.EncodeToString(digest[:])); err != nil {
+	if err := models.DB.PrepareSandboxWorkflowDispatch(ctx, stored.ID, workflowCommit, reviewedBlob, hex.EncodeToString(digest[:])); err != nil {
 		return err
 	}
 
@@ -140,12 +159,12 @@ func validateSandboxDispatch(job spec.Spec, stored *models.DiggerJob) error {
 		job.VCS.RepoOwner+"/"+job.VCS.RepoName != config.SandboxWorkflowRepository || job.Job.Namespace != config.SandboxWorkflowRepository ||
 		job.Job.PullRequestNumber == nil || *job.Job.PullRequestNumber <= 0 || *job.Job.PullRequestNumber != batch.PrNumber ||
 		job.Job.Commit != batch.CommitSha || !config.IsSandboxWorkflowGitObject(job.Job.Commit) ||
-		job.Job.EventName != "issue_comment" || job.Job.Branch != batch.BranchName || !strings.HasPrefix(job.Job.Branch, "test/pgqueuer-canary/") ||
+		job.Job.EventName != "issue_comment" || job.Job.Branch != batch.BranchName || !strings.HasPrefix(job.Job.Branch, config.SandboxWorkflowBranchPrefix) ||
 		batch.CommentId == nil || *batch.CommentId <= 0 || job.CommentId != strconv.FormatInt(*batch.CommentId, 10) {
 		return errors.New("protected dispatch job identity does not match the sandbox fixture")
 	}
 	project := job.Job.ProjectName
-	if (project != "pgqueuer-canary-a" && project != "pgqueuer-canary-b") ||
+	if !config.IsSandboxWorkflowProject(project) ||
 		stored.ProjectName != project || job.Job.ProjectDir != "projects/"+project ||
 		!slices.Equal(job.Job.Commands, []string{"digger " + string(batch.BatchType)}) ||
 		(batch.BatchType != scheduler.DiggerCommandPlan && batch.BatchType != scheduler.DiggerCommandApply) {

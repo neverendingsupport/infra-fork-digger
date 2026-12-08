@@ -13,6 +13,8 @@ const (
 	SandboxWorkflowInstallation = 171074811
 	SandboxWorkflowFile         = "protected-sandbox.yml"
 	SandboxWorkflowBranch       = "main"
+	SandboxWorkflowBranchPrefix = "test/pgqueuer-canary/"
+	SandboxLegacyWorkflowFile   = "digger_workflow.yml"
 )
 
 var sandboxWorkflowGitObject = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -29,4 +31,8 @@ func SandboxWorkflowBlob() (string, error) {
 
 func IsSandboxWorkflowGitObject(value string) bool {
 	return sandboxWorkflowGitObject.MatchString(value)
+}
+
+func IsSandboxWorkflowProject(name string) bool {
+	return name == "pgqueuer-canary-a" || name == "pgqueuer-canary-b"
 }

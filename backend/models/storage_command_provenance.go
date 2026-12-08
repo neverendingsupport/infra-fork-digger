@@ -63,19 +63,20 @@ type ExecutionOutcome struct {
 }
 
 type CommandProvenanceJob struct {
-	ExecutionOutcome   *ExecutionOutcome         `json:"execution_outcome,omitempty"`
-	DBID               uint                      `json:"db_id"`
-	JobID              string                    `json:"job_id"`
-	Project            string                    `json:"project"`
-	ProjectCheckID     string                    `json:"project_check_id"`
-	Status             scheduler.DiggerJobStatus `json:"status"`
-	WorkflowURL        string                    `json:"workflow_url"`
-	WorkflowRunID      int64                     `json:"workflow_run_id"`
-	WorkflowRunAttempt int64                     `json:"workflow_run_attempt"`
+	ProtectedWorkflow  *ProtectedWorkflowEvidence `json:"protected_workflow,omitempty"`
+	ExecutionOutcome   *ExecutionOutcome          `json:"execution_outcome,omitempty"`
+	DBID               uint                       `json:"db_id"`
+	JobID              string                     `json:"job_id"`
+	Project            string                     `json:"project"`
+	ProjectCheckID     string                     `json:"project_check_id"`
+	Status             scheduler.DiggerJobStatus  `json:"status"`
+	WorkflowURL        string                     `json:"workflow_url"`
+	WorkflowRunID      int64                      `json:"workflow_run_id"`
+	WorkflowRunAttempt int64                      `json:"workflow_run_attempt"`
 }
 
 func (db *Database) GetCommandProvenance(orgID uint, repoFullName string, prNumber int, sourceCommentID int64) (*CommandProvenance, error) {
-	jobs, _, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil, 0, false)
+	jobs, _, _, err := db.readCommandEvidence(orgID, repoFullName, prNumber, sourceCommentID, nil, CommandEvidenceOptions{})
 	return jobs, err
 }
 
@@ -87,17 +88,26 @@ func (db *Database) GetCommandEvidence(orgID uint, repo *Repo, prNumber int, sou
 
 // GetPlanSourceEvidence reads all requested command evidence in the same snapshot.
 func (db *Database) GetPlanSourceEvidence(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, rejectionVersion int, includeRetirement bool) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
+	return db.GetCommandEvidenceWithOptions(orgID, repo, prNumber, sourceCommentID, CommandEvidenceOptions{
+		RejectionVersion: rejectionVersion, IncludeRetirement: includeRetirement,
+	})
+}
+
+type CommandEvidenceOptions struct {
+	RejectionVersion         int
+	IncludeRetirement        bool
+	IncludeProtectedWorkflow bool
+}
+
+// GetCommandEvidenceWithOptions reads each opted-in projection in the same snapshot.
+func (db *Database) GetCommandEvidenceWithOptions(orgID uint, repo *Repo, prNumber int, sourceCommentID int64, options CommandEvidenceOptions) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
 	if repo == nil || orgID != repo.OrganisationID || repo.ID == 0 {
 		return nil, nil, nil, errors.New("invalid command evidence scope")
 	}
-	var scope *Repo
-	if rejectionVersion == 1 || rejectionVersion == 2 || includeRetirement {
-		scope = repo
-	}
-	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, scope, rejectionVersion, includeRetirement)
+	return db.readCommandEvidence(orgID, repo.RepoFullName, prNumber, sourceCommentID, repo, options)
 }
 
-func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo, rejectionVersion int, includeRetirement bool) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
+func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumber int, sourceCommentID int64, scope *Repo, options CommandEvidenceOptions) (*CommandProvenance, *CommandRejection, *MergedPlanRetirement, error) {
 	if orgID == 0 || repoFullName == "" || prNumber <= 0 || sourceCommentID <= 0 {
 		return nil, nil, nil, errors.New("command provenance requires organisation, repository, PR and source comment")
 	}
@@ -120,8 +130,15 @@ func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumbe
 		if len(origins) > MaxCommandProvenanceBatches {
 			return ErrProvenanceTooLarge
 		}
+		var protected bool
+		if len(origins) > 0 && options.IncludeProtectedWorkflow {
+			protected, err = hasProtectedWorkflowRepository(tx, scope)
+			if err != nil {
+				return err
+			}
+		}
 		for _, origin := range origins {
-			batch, err := commandProvenanceBatch(tx, origin)
+			batch, err := commandProvenanceBatch(tx, origin, protected)
 			if err != nil {
 				return err
 			}
@@ -129,13 +146,13 @@ func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumbe
 		}
 		if scope != nil && len(response.Batches) == 0 {
 			reader := &Database{GormDB: tx}
-			if rejectionVersion != 0 {
-				receipt, err = reader.getCommandRejection(orgID, scope, prNumber, sourceCommentID, rejectionVersion)
+			if options.RejectionVersion != 0 {
+				receipt, err = reader.getCommandRejection(orgID, scope, prNumber, sourceCommentID, options.RejectionVersion)
 				if err != nil {
 					return err
 				}
 			}
-			if includeRetirement {
+			if options.IncludeRetirement {
 				retirement, err = reader.mergedPlanRetirement(orgID, scope.ID, scope.RepoFullName, prNumber, sourceCommentID)
 			}
 			return err
@@ -149,7 +166,7 @@ func (db *Database) readCommandEvidence(orgID uint, repoFullName string, prNumbe
 	return response, receipt, retirement, nil
 }
 
-func commandProvenanceBatch(tx *gorm.DB, origin BatchCommandOrigin) (CommandProvenanceBatch, error) {
+func commandProvenanceBatch(tx *gorm.DB, origin BatchCommandOrigin, protected bool) (CommandProvenanceBatch, error) {
 	result := CommandProvenanceBatch{
 		BatchID: origin.BatchID.String(), AggregateCheckID: origin.AggregateCheckID,
 		Origin: CommandProvenanceOrigin{
@@ -171,7 +188,7 @@ func commandProvenanceBatch(tx *gorm.DB, origin BatchCommandOrigin) (CommandProv
 	if batchMatches {
 		result.Status = batch.Status
 	}
-	jobs, err := commandOriginJobs(tx, origin.BatchID)
+	jobs, err := commandOriginJobsForEvidence(tx, origin.BatchID, protected)
 	if err != nil {
 		return result, err
 	}
@@ -200,6 +217,9 @@ func commandProvenanceBatch(tx *gorm.DB, origin BatchCommandOrigin) (CommandProv
 			// Legacy zero values are explicitly unknown, even when a URL exists.
 			out.WorkflowRunID = job.WorkflowRunID
 			out.WorkflowRunAttempt = job.WorkflowRunAttempt
+			if protected && result.ManifestComplete {
+				out.ProtectedWorkflow = protectedWorkflowEvidence(origin, entry, job)
+			}
 			if result.ManifestComplete && job.DependencyRetirementOperationID != nil && job.DependencyStop != nil {
 				stop := job.DependencyStop
 				var links int64
