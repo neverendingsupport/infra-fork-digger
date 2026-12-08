@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/diggerhq/digger/backend/config"
 	"github.com/diggerhq/digger/backend/middleware"
@@ -24,6 +25,12 @@ func VerifySandboxWorkflowDispatch(c *gin.Context) {
 		c.Status(http.StatusNotFound)
 		return
 	}
+	repo, project := c.Param("repo"), c.Param("projectName")
+	if repo != strings.ReplaceAll(config.SandboxWorkflowRepository, "/", "-") ||
+		!config.IsSandboxWorkflowProject(project) {
+		c.Status(http.StatusForbidden)
+		return
+	}
 	run, err := strconv.ParseInt(c.Query("run_id"), 10, 64)
 	commit, digest := c.Query("workflow_commit"), c.Query("spec_sha256")
 	jobID := c.Param("jobId")
@@ -39,7 +46,7 @@ func VerifySandboxWorkflowDispatch(c *gin.Context) {
 		return
 	}
 	batch := job.Batch
-	if batch == nil || batch.RepoFullName != config.SandboxWorkflowRepository ||
+	if job.ProjectName != project || batch == nil || batch.RepoFullName != config.SandboxWorkflowRepository ||
 		batch.GithubInstallationId != config.SandboxWorkflowInstallation ||
 		job.WorkflowDispatchStartedAt == nil || job.DependencyRetiredAt != nil ||
 		job.ProtectedWorkflowCommit == "" || job.ProtectedWorkflowCommit != commit || job.ProtectedWorkflowBlob != blob ||

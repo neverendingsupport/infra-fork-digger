@@ -35,7 +35,7 @@ func TestSandboxProtectedWorkflowDispatch(t *testing.T) {
 	token := "cli:job-bound"
 	commit, reviewedBlob, head := strings.Repeat("1", 40), strings.Repeat("2", 40), strings.Repeat("3", 40)
 	t.Setenv("DIGGER_SANDBOX_PROTECTED_WORKFLOW_BLOB", reviewedBlob)
-	org := models.Organisation{Name: "sandbox-dispatch", ExternalId: "sandbox-dispatch", ExternalSource: "test"}
+	org := models.Organisation{Name: models.DEFAULT_ORG_NAME, ExternalId: models.DEFAULT_ORG_NAME, ExternalSource: "test"}
 	require.NoError(t, db.GormDB.Create(&org).Error)
 	_, err := db.CreateGithubInstallationLink(&org, config.SandboxWorkflowInstallation)
 	require.NoError(t, err)
@@ -90,18 +90,28 @@ func TestSandboxProtectedWorkflowDispatch(t *testing.T) {
 			WorkflowFile: "other-workflow.yml",
 		},
 	}
-	t.Setenv("JWT_AUTH", "true")
+	t.Setenv("JWT_AUTH", "false")
+	t.Setenv("HTTP_BASIC_AUTH", "true")
+	t.Setenv("BEARER_AUTH_TOKEN", "local-test-admin")
 	t.Setenv("DIGGER_INTERNAL_SECRET", "test-internal-secret")
 	router := gin.New()
 	router.GET("/api/repos/:repo_id/jobs", middleware.InternalApiAuth(), middleware.HeadersApiAuth(), GetJobsForRepoApi)
-	router.GET("/sandbox/protected-dispatch/:jobId", middleware.GetApiMiddleware(), middleware.AccessLevel(models.CliJobAccessType), VerifySandboxWorkflowDispatch)
-	verify := func(key string, run, attempt int, workflowCommit, digest string) int {
-		path := fmt.Sprintf("/sandbox/protected-dispatch/%s?run_id=%d&run_attempt=%d&workflow_commit=%s&spec_sha256=%s", jobID, run, attempt, workflowCommit, digest)
+	router.GET("/repos/:repo/projects/:projectName/jobs/:jobId/protected-dispatch", middleware.GetApiMiddleware(), middleware.AccessLevel(models.CliJobAccessType), VerifySandboxWorkflowDispatch)
+	verifyAt := func(repoPath, projectPath, key string, run, attempt int, workflowCommit, digest string) int {
+		path := fmt.Sprintf("/repos/%s/projects/%s/jobs/%s/protected-dispatch?run_id=%d&run_attempt=%d&workflow_commit=%s&spec_sha256=%s",
+			repoPath, projectPath, jobID, run, attempt, workflowCommit, digest)
 		request := httptest.NewRequest(http.MethodGet, path, nil)
-		request.Header.Set("Authorization", "Bearer "+key)
+		if key != "" {
+			request.Header.Set("Authorization", "Bearer "+key)
+		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, request)
 		return response.Code
+	}
+
+	const repoPath = "neverendingsupport-infra-digger-sandbox"
+	verify := func(key string, run, attempt int, workflowCommit, digest string) int {
+		return verifyAt(repoPath, project, key, run, attempt, workflowCommit, digest)
 	}
 
 	observe := func(version string, authenticated bool) *httptest.ResponseRecorder {
@@ -275,6 +285,16 @@ func TestSandboxProtectedWorkflowDispatch(t *testing.T) {
 			RunID: runID, RunAttempt: 1,
 		}, bound)
 		require.Equal(t, http.StatusNoContent, verify(token, runID, 1, commit, digest))
+		require.Equal(t, http.StatusForbidden, verifyAt("neverendingsupport-infra-terraform", project, token, runID, 1, commit, digest))
+		require.Equal(t, http.StatusForbidden, verifyAt(repoPath, "pgqueuer-canary-b", token, runID, 1, commit, digest))
+		require.Equal(t, http.StatusForbidden, verifyAt(repoPath, "gamma", token, runID, 1, commit, digest))
+		require.Equal(t, http.StatusForbidden, verify("", runID, 1, commit, digest))
+		require.Equal(t, http.StatusForbidden, verify("local-test-admin", runID, 1, commit, digest))
+		former := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/sandbox/protected-dispatch/"+jobID, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		router.ServeHTTP(former, req)
+		require.Equal(t, http.StatusNotFound, former.Code)
 		t.Run("retains the original reviewed blob when the pin changes", func(t *testing.T) {
 			t.Setenv("DIGGER_SANDBOX_PROTECTED_WORKFLOW_BLOB", strings.Repeat("4", 40))
 			require.Equal(t, bound, proof("1"))
