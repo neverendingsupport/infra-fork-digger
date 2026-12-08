@@ -153,6 +153,34 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 		}
 		return getRejectionEvidence(t, &repo, &org, q, 200)
 	}
+	t.Run("retired merged source redelivery", func(t *testing.T) {
+		// This fixture uses the normal signed ingress, configuration and job
+		// construction. Only the external GitHub and workflow calls are simulated.
+		original := event.Comment
+		historical := *original
+		historical.Body = github.String(historicalPlanTestBody)
+		historical.ID = github.Int64(original.GetID() + 200)
+		old := github.Timestamp{Time: stamp.Add(-time.Hour)}
+		historical.CreatedAt, historical.UpdatedAt = &old, &old
+		event.Comment = &historical
+		defer func() { event.Comment = original }()
+		binding, err := db.PlanContextBinding(t.Context(), org.ExternalId, org.ExternalSource, repo.ID)
+		require.NoError(t, err)
+		_, err = db.RetireMergedPlan(t.Context(), org.ExternalId, org.ExternalSource, binding, models.MergedPlanRetirement{
+			MergedPlanSource: models.MergedPlanSource{RepositoryID: event.Repo.GetID(), AppID: 1, InstallationID: event.Installation.GetID(),
+				BodySHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(historical.GetBody()))), SourceCreatedAt: old.Time},
+			RepoFullName: repo.RepoFullName, PRNumber: 2, SourceCommentID: historical.GetID(), MergedHeadSHA: head, MergeCommitSHA: head,
+		}, "fixture")
+		require.NoError(t, err)
+		deliver()
+		require.Zero(t, checks.Load())
+		require.Zero(t, ci.attempts)
+		for _, model := range []any{&models.DiggerLock{}, &models.DiggerJob{}, &models.DiggerBatch{}} {
+			var count int64
+			require.NoError(t, db.GormDB.Model(model).Count(&count).Error)
+			require.Zero(t, count)
+		}
+	})
 	_, err = db.CreateDiggerLock(repo.RepoFullName+"#a", 3, org.ID)
 	require.NoError(t, err)
 	_, err = db.CreateDiggerLock(repo.RepoFullName+"#b", 4, org.ID)

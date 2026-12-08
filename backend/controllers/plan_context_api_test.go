@@ -86,6 +86,7 @@ type planContextAPITestGitHub struct {
 	installationApp   int64
 	reboundApp        bool
 	prMutator         func(int, *github.Repository, *github.PullRequest)
+	commentResponse   func(*http.Request) *github.IssueComment
 	afterConfig       func()
 	mu                sync.Mutex
 	calls             []string
@@ -184,6 +185,12 @@ func (s *planContextAPITestGitHub) start(t *testing.T) utils.GithubClientProvide
 					Labels []*github.Label `json:"labels"`
 				}{pr, pr.Labels})
 			}
+		case "GET /repos/owner/repo/issues/comments/456":
+			if s.commentResponse == nil {
+				t.Error("unexpected comment lookup")
+				return
+			}
+			resp, err = scopeTestResponse(req, http.StatusOK, s.commentResponse(req))
 		case "GET " + prPath + "/files":
 			resp, err = scopeTestResponse(req, http.StatusOK, s.files)
 		case "GET /repos/owner/repo/git/commits/:sha",

@@ -175,6 +175,77 @@ The migration sets an immutable plan-specific timestamp. Only sources created st
 
 After deployment, exercise a fresh comment against a controlled open lock and read its receipt through the authenticated production endpoint before enabling a consumer. Historical commands have no plan rejection receipt, including when their original replies survive.
 
+## Retire a historical plan comment on a merged PR
+
+The provider migration owner can fence redelivery of a historical `digger plan` or `digger plan -p PROJECT` creation. The historical unscoped queue form may carry its original Infrabot recovery marker with claim, blocker, trigger-comment and head fields. Include both lines and the blank line between them in the digest. The receipt identifies the comment, its original body digest and creation time, and the merged PR that Digger observed. GitHub's issue comment creation has no original head SHA. Digger keeps prior execution unknown.
+
+### Qualify the writers
+
+Install the migration with `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED` unset. Before enabling it on the operator-serving backend, verify the repository's Digger batch and job history is intact under the same repository identity. Every comment-plan writer must use the admission transaction shipped in `nes/backend-ee/v0.1.7.32-nes.15` or a compatible successor. Drain any earlier process **and its in-flight handlers**. A replica becoming ready doesn't prove that an earlier handler has stopped. A sender that can schedule plans outside Digger needs separate accounting.
+
+Keep `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED` unset on **every shared observation listener**. The existing internal API uses a shared bearer, and its caller supplies `DIGGER_USER_ID` for audit. Any holder who can reach an enabled POST route can use it. The header cannot distinguish the migration owner from an observer.
+
+The provider deployment owner runs the migration on a separate management instance connected to the same database. Enable `DIGGER_MERGED_PLAN_RETIREMENT_ENABLED=true` only there and restrict access to that process, for example by binding its management route to the migration process's private loopback network. The process can iterate the inventory of authenticated creation events unattended, recording the POST result for each source. Shared readers keep using the GET with their existing access. If observers can reach the management route, leave the gate off.
+
+### Fence a source
+
+Use the inventory's original repository ID, App and installation, exact creation time and SHA-256 of the original comment bytes. The route takes Digger's internal repository ID, the PR number and the GitHub comment ID.
+
+```http
+POST /api/repos/42/pulls/123/plan-comments/456/retire
+Authorization: Bearer <internal-secret>
+DIGGER_ORG_ID: <external-organisation-id>
+DIGGER_ORG_SOURCE: <external-organisation-source>
+DIGGER_USER_ID: <provider-migration-owner>
+Content-Type: application/json
+
+{
+  "version": 1,
+  "repository_id": 98765,
+  "app_id": 17,
+  "installation_id": 29,
+  "body_sha256": "<64-character SHA-256 digest>",
+  "source_created_at": "2020-01-01T00:00:00Z"
+}
+```
+
+Digger reads the installation, merged PR and original comment from GitHub. An edit, a different PR or installation, an unsupported command, or a comment created after the merge fails verification. Only creations strictly before the database's plan-rejection capture epoch qualify. Newer lock rejections use the version 2 receipt.
+
+The installation and repository must still belong to the caller's organisation when Digger fences the comment. The ordinary admission row and any captured origin for this source take precedence, including an unsealed batch or a handler that stopped after admission. When either has already won, the POST returns 409. Continue to follow those batches through the source-scoped GET. A prior admission without a surviving origin needs provider investigation.
+
+A successful POST returns HTTP 200 and `command_retirement`. Repeating the same verified request returns the stored decision. Turning the setting off stops new POST requests. It leaves the permanent fence and the GET available. On rollback to `.nes.15`, keep the database migration installed. That release rolls back all project-lock writes for a fenced source and skips job creation. Its GET omits `command_retirement`, so consumers waiting for a receipt must wait for a compatible reader. Rolling back earlier writers or restoring a database that lost fences invalidates the handoff.
+
+### Read the retirement and follow existing work
+
+Add `command_retirement_version=1` to the source-scoped jobs GET. It can appear alongside `command_rejection_version=2`. All requested projections come from one database snapshot. A missing or null `command_retirement` leaves the source unresolved.
+
+```http
+GET /api/repos/42/jobs?pr_number=123&source_comment_id=456&command_rejection_version=2&command_retirement_version=1
+```
+
+The version 1 receipt has `kind=merged_plan_comment_retirement`, `reason=merged_pr`, `command=plan`, `redelivery_fenced=true` and `prior_execution=unknown`. Match the repository ID and name, App, installation, PR, comment ID, body digest and creation time to the signed source. Match `merged_head_sha` and `merge_commit_sha` to the merged PR. `retired_at` is the database's decision timestamp.
+
+| `settlement_state` | Consumer action |
+| --- | --- |
+| `clear` | The complete inventory found zero potentially related retained batches and zero project locks held by this PR. A matching source with a complete, empty manifest can stop holding its own reservation. Continue following independent work under its own identity. |
+| `prior_work_requires_review` | Keep the reservation. Redelivery is fenced, but an older queued job can still start or a previously claimed attempt can already be running. |
+
+Digger inspects batches across all heads of this PR, including soft-deleted batches. A matching origin for a different comment distinguishes independent work. Every unattributed batch remains a candidate, even one marked successful. The operation never cancels jobs or releases locks.
+
+The permanent `prior_work` observation includes `project_lock_held`, up to 20 authorised `batch_ids`, and `inventory_complete`. More than 20 candidates or a candidate outside the current installation makes the inventory incomplete. The GET retains the original observation if a batch is purged or the PR's lock is subsequently released.
+
+To recheck an identified batch, the provider owner can read its current jobs with the read-only database connection used for dispatch investigations. Set the psql variable `batch_id` to an ID from the receipt.
+
+```sql
+SELECT digger_job_id, project_name, status, workflow_dispatch_started_at,
+       workflow_run_id, workflow_run_attempt, deleted_at
+FROM digger_jobs
+WHERE batch_id = :'batch_id'
+ORDER BY id;
+```
+
+The claim and workflow attempt identify what to check in the worker and GitHub. A missing row or a terminal aggregate alone cannot qualify a held receipt. Where a complete original manifest and a failed dependency do exist, follow the [historical dependent procedure](/ce/reference/historical-dependency-stop). An unattributed historical batch stays with the provider owner until a separate recovery can verify all of its work. Version 1 keeps its original hold.
+
 ## Workflow dispatch
 
 A project with several dependencies has one job shared by all of its parents. When the parents finish together, the backend commits a dispatch claim before calling GitHub. Only the caller that acquires that claim can send the workflow request. A late status report, including `created`, cannot erase the claim or permit another dispatch. Accepted status reports update the job's progress and workflow attempt together.
