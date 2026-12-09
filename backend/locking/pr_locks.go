@@ -8,6 +8,7 @@ import (
 
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/libs/ci"
+	githubci "github.com/diggerhq/digger/libs/ci/github"
 	"github.com/diggerhq/digger/libs/comment_utils/reporting"
 	"github.com/diggerhq/digger/libs/digger_config"
 	"github.com/diggerhq/digger/libs/locking"
@@ -31,6 +32,11 @@ func PerformPRLockingAction(config *digger_config.DiggerConfig, orgId uint, ciSe
 // repository lock is acquired. Without project locking it still checks the
 // source before allowing the caller to produce provider effects.
 func PerformPRLockingActionWithCheck(config *digger_config.DiggerConfig, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand, check func(context.Context) error) error {
+	return PerformPRLockingActionOn(models.DB, config, orgId, ciService, repoFullName, prNumber, projects, command, check)
+}
+
+// PerformPRLockingActionOn takes the repository lock on the pinned PR work session.
+func PerformPRLockingActionOn(db *models.Database, config *digger_config.DiggerConfig, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand, check func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), RepositoryLockTimeout)
 	defer cancel()
 	if !config.PrLocks {
@@ -39,7 +45,7 @@ func PerformPRLockingActionWithCheck(config *digger_config.DiggerConfig, orgId u
 		}
 		return check(ctx)
 	}
-	return models.DB.WithRepositoryPRLocks(ctx, repoFullName, RepositoryLockTimeout, func(tx *models.Database) error {
+	return db.WithRepositoryPRLocks(ctx, repoFullName, RepositoryLockTimeout, func(tx *models.Database) error {
 		if check != nil {
 			if err := check(ctx); err != nil {
 				return err
@@ -51,6 +57,9 @@ func PerformPRLockingActionWithCheck(config *digger_config.DiggerConfig, orgId u
 
 // PerformProjectLocks uses the caller's repository lock transaction.
 func PerformProjectLocks(tx *models.Database, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand) error {
+	if _, github := ciService.(*githubci.GithubService); github {
+		ciService = githubExplicitLockRelease{ciService}
+	}
 	locks := make([]locking.PullRequestLock, 0, len(projects))
 	for _, project := range projects {
 		locks = append(locks, locking.PullRequestLock{
@@ -78,3 +87,7 @@ func LockFailureComment(err error) string {
 	}
 	return ":x: Couldn't check project locks, so this request was skipped. Try again shortly."
 }
+
+type githubExplicitLockRelease struct{ ci.PullRequestService }
+
+func (githubExplicitLockRelease) IsClosed(int) (bool, error) { return false, nil }

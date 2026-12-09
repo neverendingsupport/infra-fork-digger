@@ -192,6 +192,13 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	waitRejectionWebhook(t)
 	require.Positive(t, lockReplies.Load(), "automatic PR event reached the same rejection")
 	require.JSONEq(t, "null", string(query(orig, 2)["command_rejection"]))
+	deliver()
+	require.JSONEq(t, "null", string(query(orig, 2)["command_rejection"]),
+		"a closed holder without stopped-work evidence remains held and is not an open-holder rejection")
+	heldByClosed, err := db.GetDiggerLock(repo.RepoFullName + "#a")
+	require.NoError(t, err)
+	require.Equal(t, 3, heldByClosed.LockId)
+	require.NoError(t, db.DeleteAllLocksAcquiredByPR(3, repo.RepoFullName, org.ID))
 
 	send("issue_comment", "1", &event)
 	send("issue_comment", "1", &event)
@@ -204,9 +211,8 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	require.NotContains(t, query(orig, 0), "command_rejection")
 	require.Positive(t, closedOwnerReads.Load())
 	require.Positive(t, foreignOwnerReads.Load())
-	held, err := db.GetDiggerLock(repo.RepoFullName + "#a")
-	require.NoError(t, err)
-	require.Equal(t, 3, held.LockId, "earlier stale-owner release must roll back")
+	_, err = db.GetDiggerLock(repo.RepoFullName + "#a")
+	require.Error(t, err, "open-holder rejection rolls back other changes in the same request")
 	require.Zero(t, checks.Load())
 	require.Zero(t, ci.attempts)
 	var jobs int64
@@ -278,7 +284,7 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	require.JSONEq(t, "null", string(query(orig+46, 2)["command_rejection"]))
 	require.Zero(t, ci.attempts)
 	require.Zero(t, checks.Load())
-	held, err = db.GetDiggerLock(repo.RepoFullName + "#b")
+	held, err := db.GetDiggerLock(repo.RepoFullName + "#b")
 	require.NoError(t, err)
 	require.Equal(t, 4, held.LockId)
 
@@ -291,7 +297,7 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 	require.NoError(t, db.GormDB.Delete(duplicate).Error)
 
 	// Cancel the caller while checking the holder or verifying the requesting PR.
-	// Neither case may keep the earlier stale-lock cleanup or a rejection row.
+	// Earlier writes in the same repository transaction must roll back.
 	projects := []digger_config.Project{{Name: "a"}, {Name: "b"}}
 	proposed := []scheduler.Job{{ProjectName: "a"}, {ProjectName: "b"}}
 	for i, number := range []int{4, 2} {
@@ -317,9 +323,8 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 			require.ErrorIs(t, err, locking.ErrLockedByAnotherPR)
 		}
 		require.JSONEq(t, "null", string(query(event.Comment.GetID(), 2)["command_rejection"]))
-		held, err := db.GetDiggerLock(repo.RepoFullName + "#a")
-		require.NoError(t, err)
-		require.Equal(t, 3, held.LockId)
+		_, err = db.GetDiggerLock(repo.RepoFullName + "#a")
+		require.Error(t, err, "a failed request must not leave its earlier project lock")
 	}
 
 	// Removing the block and restarting the handler cannot dispatch either rejected source.

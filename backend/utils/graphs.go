@@ -15,6 +15,11 @@ import (
 
 // ConvertJobsToDiggerJobs jobs is map with project name as a key and a Job as a value
 func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType string, vcsType models.DiggerVCSType, organisationId uint, jobsMap map[string]scheduler.Job, projectMap map[string]configuration.Project, projectsGraph graph.Graph[string, configuration.Project], githubInstallationId int64, branch string, prNumber int, repoOwner string, repoName string, repoFullName string, commitSha string, commentId *int64, diggerConfigStr string, gitlabProjectId int, aiSummaryCommentId string, reportTerraformOutput bool, coverAllImpactedProjects bool, VCSConnectionId *uint, batchCheckRunData *CheckRunData, jobsCheckRunIdsMap map[string]CheckRunData, origin *models.GitHubCommandSource, ready ...*models.ReadyPlanAttempt) (*uuid.UUID, map[string]*models.DiggerJob, error) {
+	return ConvertJobsToDiggerJobsOn(models.DB, jobType, jobReporterType, vcsType, organisationId, jobsMap, projectMap, projectsGraph, githubInstallationId, branch, prNumber, repoOwner, repoName, repoFullName, commitSha, commentId, diggerConfigStr, gitlabProjectId, aiSummaryCommentId, reportTerraformOutput, coverAllImpactedProjects, VCSConnectionId, batchCheckRunData, jobsCheckRunIdsMap, origin, ready...)
+}
+
+// ConvertJobsToDiggerJobsOn persists the accepted batch on its caller's PR work session.
+func ConvertJobsToDiggerJobsOn(db *models.Database, jobType scheduler.DiggerCommand, jobReporterType string, vcsType models.DiggerVCSType, organisationId uint, jobsMap map[string]scheduler.Job, projectMap map[string]configuration.Project, projectsGraph graph.Graph[string, configuration.Project], githubInstallationId int64, branch string, prNumber int, repoOwner string, repoName string, repoFullName string, commitSha string, commentId *int64, diggerConfigStr string, gitlabProjectId int, aiSummaryCommentId string, reportTerraformOutput bool, coverAllImpactedProjects bool, VCSConnectionId *uint, batchCheckRunData *CheckRunData, jobsCheckRunIdsMap map[string]CheckRunData, origin *models.GitHubCommandSource, ready ...*models.ReadyPlanAttempt) (*uuid.UUID, map[string]*models.DiggerJob, error) {
 	slog.Info("Converting jobs to Digger jobs",
 		"jobType", jobType,
 		"vcsType", vcsType,
@@ -30,7 +35,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 	)
 
 	result := make(map[string]*models.DiggerJob)
-	organisation, err := models.DB.GetOrganisationById(organisationId)
+	organisation, err := db.GetOrganisationById(organisationId)
 	if err != nil {
 		slog.Error("Failed to get organisation",
 			"organisationId", organisationId,
@@ -40,7 +45,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 	}
 	organisationName := organisation.Name
 	if vcsType == models.DiggerVCSGitlab || vcsType == models.DiggerVCSBitbucket {
-		if err := models.DB.EnsureProducerRepository(organisationId, vcsType, repoFullName, repoOwner, repoName); err != nil {
+		if err := db.EnsureProducerRepository(organisationId, vcsType, repoFullName, repoOwner, repoName); err != nil {
 			return nil, nil, fmt.Errorf("persist producer repository ownership: %w", err)
 		}
 	}
@@ -50,7 +55,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 	slog.Debug("Processing jobs", "count", len(jobsMap))
 	marshalledJobsMap := map[string][]byte{}
 	for projectName, job := range jobsMap {
-		jobToken, err := models.DB.CreateDiggerJobToken(organisationId)
+		jobToken, err := db.CreateDiggerJobToken(organisationId)
 		if err != nil {
 			slog.Error("Failed to create job token",
 				"projectName", projectName,
@@ -82,7 +87,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 		batchCheckRunId = &batchCheckRunData.Id
 		batchCheckRunUrl = &batchCheckRunData.Url
 	}
-	batch, err := models.DB.CreateDiggerBatch(vcsType, githubInstallationId, repoOwner, repoName, repoFullName, prNumber, diggerConfigStr, branch, jobType, commentId, gitlabProjectId, aiSummaryCommentId, reportTerraformOutput, coverAllImpactedProjects, VCSConnectionId, commitSha, batchCheckRunId, batchCheckRunUrl, ready...)
+	batch, err := db.CreateDiggerBatch(vcsType, githubInstallationId, repoOwner, repoName, repoFullName, prNumber, diggerConfigStr, branch, jobType, commentId, gitlabProjectId, aiSummaryCommentId, reportTerraformOutput, coverAllImpactedProjects, VCSConnectionId, commitSha, batchCheckRunId, batchCheckRunUrl, ready...)
 	if err != nil {
 		slog.Error("Failed to create batch", "error", err)
 		return nil, nil, fmt.Errorf("failed to create batch: %v", err)
@@ -94,7 +99,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 		for project := range jobsMap {
 			projects = append(projects, project)
 		}
-		if err := models.DB.CreateBatchCommandOrigin(batch.ID, *origin, projects); err != nil {
+		if err := db.CreateBatchCommandOrigin(batch.ID, *origin, projects); err != nil {
 			return nil, nil, fmt.Errorf("record batch command origin: %w", err)
 		}
 	}
@@ -119,12 +124,12 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 		}
 		// A project is one job, even when it has several dependencies. Each
 		// dependency points to that same child so all parents gate its execution.
-		job, err := models.DB.CreateDiggerJob(batch.ID, marshalledJobsMap[value], projectMap[value].WorkflowFile, checkID, checkURL, jobReporterType, value)
+		job, err := db.CreateDiggerJob(batch.ID, marshalledJobsMap[value], projectMap[value].WorkflowFile, checkID, checkURL, jobReporterType, value)
 		if err != nil {
 			visitErr = fmt.Errorf("create project job %s: %w", value, err)
 			return true
 		}
-		if _, err := models.DB.CreateDiggerJobLink(job.DiggerJobID, repoFullName); err != nil {
+		if _, err := db.CreateDiggerJobLink(job.DiggerJobID, repoFullName); err != nil {
 			visitErr = fmt.Errorf("link project job %s: %w", value, err)
 			return true
 		}
@@ -134,7 +139,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 				visitErr = fmt.Errorf("project %s has an uncreated parent %s", value, edge.Source)
 				return true
 			}
-			if err := models.DB.CreateDiggerJobParentLink(parent.DiggerJobID, job.DiggerJobID); err != nil {
+			if err := db.CreateDiggerJobParentLink(parent.DiggerJobID, job.DiggerJobID); err != nil {
 				visitErr = fmt.Errorf("link project dependency %s: %w", value, err)
 				return true
 			}
@@ -157,7 +162,7 @@ func ConvertJobsToDiggerJobs(jobType scheduler.DiggerCommand, jobReporterType st
 	}
 
 	if origin != nil {
-		if err := models.DB.SealBatchCommandOrigin(batch.ID); err != nil {
+		if err := db.SealBatchCommandOrigin(batch.ID); err != nil {
 			return nil, nil, fmt.Errorf("verify batch command manifest: %w", err)
 		}
 	}

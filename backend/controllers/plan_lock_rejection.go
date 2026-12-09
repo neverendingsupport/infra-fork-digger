@@ -22,6 +22,10 @@ var errCommentPlanFenced = errors.New("source comment permanently rejected befor
 // performCommentPlanLocks commits admission before job checks or dispatch.
 // Only this comment entry point can publish a receipt for a lock conflict.
 func performCommentPlanLocks(ctx context.Context, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, prLocks bool, projects []digger_config.Project, jobs []scheduler.Job) error {
+	return performCommentPlanLocksOn(ctx, models.DB, event, orgID, appID, gh, head, prLocks, projects, jobs)
+}
+
+func performCommentPlanLocksOn(ctx context.Context, db *models.Database, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, prLocks bool, projects []digger_config.Project, jobs []scheduler.Job) error {
 	source, err := githubCommandSource(event)
 	if err != nil {
 		return err
@@ -36,12 +40,12 @@ func performCommentPlanLocks(ctx context.Context, event *github.IssueCommentEven
 	ctx, cancel := context.WithTimeout(ctx, backendlocking.RepositoryLockTimeout)
 	defer cancel()
 	if !prLocks {
-		return admit(&models.Database{GormDB: models.DB.GormDB.WithContext(ctx)})
+		return admit(&models.Database{GormDB: db.GormDB.WithContext(ctx)})
 	}
 	pr := event.Issue.GetNumber()
 	repo := event.Repo.GetFullName()
 	var conflictErr error
-	err = models.DB.WithRepositoryPRLocks(ctx, repo, backendlocking.RepositoryLockTimeout, func(tx *models.Database) error {
+	err = db.WithRepositoryPRLocks(ctx, repo, backendlocking.RepositoryLockTimeout, func(tx *models.Database) error {
 		if err := tx.GormDB.Exec("SAVEPOINT plan_project_locks").Error; err != nil {
 			return err
 		}
@@ -84,7 +88,9 @@ type planLockHolder struct {
 func (h *planLockHolder) IsClosed(number int) (bool, error) {
 	pr, _, err := h.Client.PullRequests.Get(h.ctx, h.Owner, h.RepoName, number)
 	h.snapshot = pr
-	return pr.GetState() == "closed", err
+	// Preserve the observation for conflict provenance. Closed is not
+	// sufficient to take a previous holder's project in the GitHub backend.
+	return false, err
 }
 
 func openPlanPR(pr *github.PullRequest, number int, repo string, repositoryID int64) bool {

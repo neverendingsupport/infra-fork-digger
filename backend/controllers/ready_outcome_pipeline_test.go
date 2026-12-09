@@ -90,12 +90,12 @@ func newReadyPipelineWithConfig(t *testing.T, config string) *readyPipeline {
 	p := &readyPipeline{db: db, org: org, repo: repo, ci: &readyPipelineCI{}}
 	payload := fmt.Sprintf(`{"action":"ready_for_review","number":2,
 		"pull_request":{"id":42,"number":2,"state":"open","draft":false,"updated_at":%q,
-			"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":%q,"repo":{"id":71}}},
+			"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":%q,"repo":{"id":71,"full_name":"owner/repo"}}},
 		"repository":{"id":71,"name":"repo","full_name":"owner/repo","default_branch":"main","owner":{"login":"owner"},"clone_url":%q},
 		"installation":{"id":23},"sender":{"id":17,"login":"requester"}}`, when.Format(time.RFC3339), head, base, cloneURL)
 	require.NoError(t, json.Unmarshal([]byte(payload), &p.event))
 	p.timeline = readyPipelineTimeline(101, when)
-	pull := fmt.Sprintf(`{"id":42,"number":2,"state":"open","draft":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":%q,"repo":{"id":71}}}`, head, base)
+	pull := fmt.Sprintf(`{"id":42,"number":2,"state":"open","draft":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":%q,"repo":{"id":71,"full_name":"owner/repo"}}}`, head, base)
 	transport := commandOriginTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := http.StatusOK, "{}"
 		switch {

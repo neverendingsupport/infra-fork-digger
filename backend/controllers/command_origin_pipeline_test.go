@@ -74,7 +74,7 @@ func commandPipelineDBFor(t *testing.T, repoFullName string, installationID int6
 	require.NoError(t, err)
 	require.NoError(t, gdb.AutoMigrate(&models.Organisation{}, &models.Repo{}, &models.GithubAppInstallation{},
 		&models.GithubAppInstallationLink{}, &models.DiggerBatch{}, &models.DiggerJob{}, &models.BatchCommandOrigin{}, &models.ReadyHistoricalDrain{},
-		&models.GithubDiggerJobLink{}, &models.DiggerJobParentLink{}, &models.JobToken{}, &models.DetectionRun{}))
+		&models.GithubDiggerJobLink{}, &models.DiggerJobParentLink{}, &models.JobToken{}, &models.DetectionRun{}, &models.PRLockCleanup{}))
 	require.NoError(t, gdb.Exec(`CREATE TABLE command_decisions (repository_id INTEGER NOT NULL, source_comment_id INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repository_id, source_comment_id))`).Error)
 	require.NoError(t, gdb.Exec("CREATE TABLE ready_plan_protocol (id integer PRIMARY KEY, cutover_at datetime NOT NULL)").Error)
 	// The two legacy ORM models reuse idx_org_repo. Preserve the Repo
@@ -179,7 +179,7 @@ func testCommandOriginPipeline(t *testing.T, config string, projects int, failur
 		status, body := http.StatusOK, "{}"
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/pulls/2"):
-			body = fmt.Sprintf(`{"number":2,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base-sha"},"merged":false}`, headSha)
+			body = fmt.Sprintf(`{"number":2,"state":"open","head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base-sha","repo":{"id":%d,"full_name":%q}},"merged":false}`, headSha, event.GetRepo().GetID(), event.GetRepo().GetFullName())
 		case strings.HasSuffix(r.URL.Path, "/pulls/2/files"):
 			body = `[{"filename":"dev/main.tf"}]`
 		case strings.HasSuffix(r.URL.Path, "/pulls/2/merge"):

@@ -21,7 +21,7 @@ const defaultShutdownTimeout = 15 * time.Second
 // Serve runs r on port until SIGTERM or SIGINT. It then stops accepting
 // connections and waits, up to DIGGER_SHUTDOWN_TIMEOUT, for in-flight
 // requests and the work they started with background.Go.
-func Serve(r *gin.Engine, port int) {
+func Serve(r *gin.Engine, port int, workers ...func(context.Context)) {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	// Restore default signal handling, so a second signal stops the process.
@@ -33,6 +33,10 @@ func Serve(r *gin.Engine, port int) {
 		os.Exit(1)
 	}
 	slog.Info("Listening", "addr", l.Addr().String())
+
+	for _, runWorker := range workers {
+		background.Go(ctx, func(context.Context) { runWorker(ctx) })
+	}
 
 	srv := &http.Server{Handler: r.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	err = run(ctx, srv, l, shutdownTimeout())

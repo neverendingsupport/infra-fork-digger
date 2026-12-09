@@ -163,7 +163,44 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		return fmt.Errorf("error getting organisation")
 	}
 
-	diggerYmlStr, ghService, config, projectsGraph, prSourceBranch, commitSha, changedFiles, err := getDiggerConfigForPR(gh, orgId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, issueNumber)
+	diggerCommand, err := scheduler.GetCommandFromComment(commentBody)
+	if err != nil {
+		commentReporterManager.UpdateComment(":x: Could not recognize the Digger command.")
+		return err
+	}
+	repoID := payload.GetRepo().GetID()
+	live, err := readPRWorkState(ctx, ghService, repoFullName, repoID, issueNumber)
+	if err != nil {
+		return err
+	}
+	scope := models.PRUnlockScope{OrganisationID: orgId, InstallationID: installationId, Repo: repoFullName, Number: issueNumber}
+	if live.GetState() == "closed" {
+		if *diggerCommand != scheduler.DiggerCommandUnlock {
+			slog.Info("Ignoring command for a closed PR", "repo", repoFullName, "pr", issueNumber, "command", *diggerCommand)
+			return nil
+		}
+		deleted, err := prHeadBranchDeleted(ctx, ghService, live)
+		if err != nil {
+			return reportPRUnlock(&commentReporterManager, 0, err)
+		}
+		if deleted {
+			flags, err := generic.ParseDiggerUnlockFlags(commentBody)
+			if err != nil || len(flags.Directories) > 0 || flags.Layer >= 0 {
+				return reportPRUnlock(&commentReporterManager, 0, errors.New("deleted-branch unlock requires a bare command or exact project selectors"))
+			}
+			if len(flags.Projects) > 0 {
+				scope.Projects = flags.Projects
+			}
+			policy, err := readDeletedBranchPolicy(ctx, ghService, live)
+			if err != nil {
+				return reportPRUnlock(&commentReporterManager, 0, err)
+			}
+			count, err := authorizedCommentPRUnlock(ctx, ghService, scope, repoID, live, payload, policy)
+			return reportPRUnlock(&commentReporterManager, count, err)
+		}
+	}
+
+	diggerYmlStr, ghService, config, projectsGraph, prSourceBranch, commitSha, changedFiles, err := getDiggerConfigForPR(gh, orgId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, issueNumber, live)
 	if err != nil {
 		slog.Error("Error getting Digger config for PR",
 			"issueNumber", issueNumber,
@@ -193,6 +230,24 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 				return nil
 			}
 		}
+	}
+
+	if *diggerCommand == scheduler.DiggerCommandUnlock {
+		flags, err := generic.ParseDiggerUnlockFlags(commentBody)
+		if err != nil {
+			return reportPRUnlock(&commentReporterManager, 0, err)
+		}
+		if len(flags.Projects) > 0 || len(flags.Directories) > 0 || flags.Layer >= 0 {
+			scope.Projects = append([]string{}, flags.Projects...)
+			projects := generic.FilterTargetBranchForImpactedProjects(config.Projects, defaultBranch, live.GetBase().GetRef())
+			for _, project := range projects {
+				if slices.Contains(flags.Directories, project.Dir) || (flags.Layer >= 0 && int(project.Layer) == flags.Layer) {
+					scope.Projects = append(scope.Projects, project.Name)
+				}
+			}
+		}
+		count, err := authorizedCommentPRUnlock(ctx, ghService, scope, repoID, live, payload, config)
+		return reportPRUnlock(&commentReporterManager, count, err)
 	}
 
 	if config.DisableDiggerApplyComment && strings.HasPrefix(cleanedComment, "digger apply") {
@@ -241,36 +296,7 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		return fmt.Errorf("error initializing comment reporter")
 	}
 
-	slog.Debug("Parsing Digger command from comment",
-		"issueNumber", issueNumber,
-		"comment", commentBody,
-	)
-
-	diggerCommand, err := scheduler.GetCommandFromComment(commentBody)
-	if err != nil {
-		slog.Error("Unknown Digger command in comment",
-			"issueNumber", issueNumber,
-			"comment", commentBody,
-			"error", err,
-		)
-		commentReporterManager.UpdateComment(fmt.Sprintf(":x: Could not recognise comment, error: %v", err))
-		return fmt.Errorf("unknown digger command in comment %v", err)
-	}
-
-	slog.Info("Detected Digger command",
-		"issueNumber", issueNumber,
-		"command", *diggerCommand,
-	)
-
-	prBranchName, _, targetBranch, _, err := ghService.GetBranchName(issueNumber)
-	if err != nil {
-		slog.Error("Error getting branch name",
-			"issueNumber", issueNumber,
-			"error", err,
-		)
-		commentReporterManager.UpdateComment(fmt.Sprintf(":x: GetBranchName error: %v", err))
-		return fmt.Errorf("error while fetching branch name")
-	}
+	prBranchName, targetBranch := live.GetHead().GetRef(), live.GetBase().GetRef()
 
 	slog.Debug("Retrieved PR branch name",
 		"issueNumber", issueNumber,
@@ -418,30 +444,6 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 			commentReporterManager.UpdateComment(":construction_worker: Ignoring event as it is a draft and draft PRs are configured to be ignored")
 		}
 
-		// special case to unlock all locks aquired by this PR
-		if *diggerCommand == scheduler.DiggerCommandUnlock {
-			err := models.DB.DeleteAllLocksAcquiredByPR(issueNumber, repoFullName, orgId)
-			if err != nil {
-				slog.Error("Failed to delete locks",
-					"prNumber", issueNumber,
-					"command", *diggerCommand,
-					"error", err,
-				)
-				commentReporterManager.UpdateComment(fmt.Sprintf(":x: Failed to delete locks: %v", err))
-				return fmt.Errorf("failed to delete locks: %v", err)
-			}
-			commentReporterManager.UpdateComment(fmt.Sprintf(":white_check_mark: Command %v completed successfully", *diggerCommand))
-		}
-
-		return nil
-	}
-
-	commentParts, _, _ := generic.ParseDiggerCommentFlags(commentBody)
-	force := commentParts != nil && commentParts.Force
-	duplicateMsg, _, releaseCommandLock := guardDuplicateCommand(*diggerCommand, force, repoFullName, issueNumber, *commitSha, impactedProjectsForComment)
-	defer releaseCommandLock()
-	if duplicateMsg != "" {
-		commentReporterManager.UpdateComment(duplicateMsg)
 		return nil
 	}
 
@@ -462,12 +464,34 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		}
 	}
 
+	workDB, releasePRWork, err := acquirePRWork(ctx, orgId, repoFullName, issueNumber)
+	if err != nil {
+		return err
+	}
+	defer releasePRWork()
+	current, err := readPRWorkState(ctx, ghService, repoFullName, repoID, issueNumber)
+	if err != nil {
+		return err
+	}
+	if current.GetState() != "open" || current.GetHead().GetSHA() != *commitSha {
+		slog.Info("Ignoring a command after its PR state changed", "repo", repoFullName, "pr", issueNumber, "command", *diggerCommand)
+		return nil
+	}
+	commentParts, _, _ := generic.ParseDiggerCommentFlags(commentBody)
+	force := commentParts != nil && commentParts.Force
+	duplicateMsg, _, releaseCommandLock := guardDuplicateCommand(*diggerCommand, force, repoFullName, issueNumber, *commitSha, impactedProjectsForComment)
+	defer releaseCommandLock()
+	if duplicateMsg != "" {
+		commentReporterManager.UpdateComment(duplicateMsg)
+		return nil
+	}
+
 	if *diggerCommand == scheduler.DiggerCommandApply {
 		source, err := githubCommandSource(payload)
 		if err != nil {
 			return err
 		}
-		admitted, err := models.DB.AdmitCommentCommand(*source)
+		admitted, err := workDB.AdmitCommentCommand(*source)
 		if err != nil {
 			slog.Error("digger.apply.admission_failed", "commentId", userCommentId, "error", err)
 			return err
@@ -480,13 +504,13 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 
 	// perform unlocking in backend
 	if *diggerCommand == scheduler.DiggerCommandPlan {
-		err = performCommentPlanLocks(ctx, payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
+		err = performCommentPlanLocksOn(ctx, workDB, payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
 		if errors.Is(err, errCommentPlanFenced) {
 			slog.Info("digger.plan.redelivery_fenced", "commentId", userCommentId, "issueNumber", issueNumber)
 			return nil
 		}
 	} else {
-		err = locking2.PerformPRLockingAction(config, orgId, ghService, repoFullName, issueNumber, impactedProjectsForComment, *diggerCommand)
+		err = locking2.PerformPRLockingActionOn(workDB, config, orgId, githubExplicitLockRelease{ghService}, repoFullName, issueNumber, impactedProjectsForComment, *diggerCommand, nil)
 	}
 	if err != nil {
 		slog.Error("Failed to perform lock action",
@@ -498,28 +522,8 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		return fmt.Errorf("failed perform lock action: %v", err)
 	}
 
-	// remove any dangling locks which are no longer in the list of impacted projects
-	if *diggerCommand == scheduler.DiggerCommandUnlock {
-		err := models.DB.DeleteAllLocksAcquiredByPR(issueNumber, repoFullName, orgId)
-		if err != nil {
-			slog.Error("Failed to delete locks",
-				"prNumber", issueNumber,
-				"command", *diggerCommand,
-				"error", err,
-			)
-			commentReporterManager.UpdateComment(fmt.Sprintf(":x: Failed to delete locks: %v", err))
-			return fmt.Errorf("failed to delete locks: %v", err)
-		}
-	}
-
-	// if commands are locking or unlocking we don't need to trigger any jobs
-	if *diggerCommand == scheduler.DiggerCommandUnlock ||
-		*diggerCommand == scheduler.DiggerCommandLock {
-		slog.Info("Lock/unlock command completed successfully",
-			"issueNumber", issueNumber,
-			"command", *diggerCommand,
-		)
-		commentReporterManager.UpdateComment(fmt.Sprintf(":white_check_mark: Command %v completed successfully", *diggerCommand))
+	if *diggerCommand == scheduler.DiggerCommandLock {
+		commentReporterManager.UpdateComment(":white_check_mark: Command lock completed successfully")
 		return nil
 	}
 
@@ -638,7 +642,7 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		return fmt.Errorf("record GitHub command source: %w", err)
 	}
 
-	batchId, _, err := utils.ConvertJobsToDiggerJobs(*diggerCommand, reporterType, "github", orgId, impactedProjectsJobMap, impactedProjectsMap, projectsGraph, installationId, *prSourceBranch, issueNumber, repoOwner, repoName, repoFullName, *commitSha, &reporterCommentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobCheckRunDataMap, origin)
+	batchId, _, err := utils.ConvertJobsToDiggerJobsOn(workDB, *diggerCommand, reporterType, "github", orgId, impactedProjectsJobMap, impactedProjectsMap, projectsGraph, installationId, *prSourceBranch, issueNumber, repoOwner, repoName, repoFullName, *commitSha, &reporterCommentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobCheckRunDataMap, origin)
 	if err != nil {
 		slog.Error("Error converting jobs to Digger jobs",
 			"issueNumber", issueNumber,
@@ -647,6 +651,7 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 		commentReporterManager.UpdateComment(fmt.Sprintf(":x: ConvertJobsToDiggerJobs error: %v", err))
 		return fmt.Errorf("error converting jobs")
 	}
+	releasePRWork()
 	releaseCommandLock()
 
 	slog.Info("Successfully created batch for jobs",

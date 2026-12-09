@@ -21,5 +21,5 @@ func main() {
 	r := bootstrap.Bootstrap(templates, ghController)
 	r.GET("/", controllers.Home)
 	port := config.GetPort()
-	bootstrap.Serve(r, port)
+	bootstrap.Serve(r, port, ghController.RunPRLockCleanupRetries)
 }
