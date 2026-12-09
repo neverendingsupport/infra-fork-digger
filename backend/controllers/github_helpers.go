@@ -699,7 +699,7 @@ func GetDiggerConfigForBranchWithGracefulHandling(gh utils.GithubClientProvider,
 }
 
 // TODO: Refactor this func to receive ghService as input
-func getDiggerConfigForPR(gh utils.GithubClientProvider, orgId uint, prLabels []string, installationId int64, repoFullName string, repoOwner string, repoName string, cloneUrl string, prNumber int) (string, *github2.GithubService, *digger_config.DiggerConfig, graph.Graph[string, digger_config.Project], *string, *string, []string, error) {
+func getDiggerConfigForPR(gh utils.GithubClientProvider, orgId uint, prLabels []string, installationId int64, repoFullName string, repoOwner string, repoName string, cloneUrl string, prNumber int, current ...*github.PullRequest) (string, *github2.GithubService, *digger_config.DiggerConfig, graph.Graph[string, digger_config.Project], *string, *string, []string, error) {
 	slog.Info("Getting Digger config for PR",
 		slog.Group("repository",
 			slog.String("fullName", repoFullName),
@@ -722,17 +722,15 @@ func getDiggerConfigForPR(gh utils.GithubClientProvider, orgId uint, prLabels []
 		return "", nil, nil, nil, nil, nil, nil, fmt.Errorf("error getting github service")
 	}
 
-	var prBranch string
-	prBranch, prCommitSha, _, _, err := ghService.GetBranchName(prNumber)
-	if err != nil {
-		slog.Error("Error getting branch name for PR",
-			"prNumber", prNumber,
-			"repoFullName", repoFullName,
-			"error", err,
-		)
-		return "", nil, nil, nil, nil, nil, nil, fmt.Errorf("error getting branch name")
+	var prBranch, prCommitSha string
+	if len(current) > 0 {
+		prBranch, prCommitSha = current[0].GetHead().GetRef(), current[0].GetHead().GetSHA()
+	} else {
+		prBranch, prCommitSha, _, _, err = ghService.GetBranchName(prNumber)
+		if err != nil {
+			return "", nil, nil, nil, nil, nil, nil, fmt.Errorf("error getting branch name: %w", err)
+		}
 	}
-
 
 	slog.Debug("Retrieved PR details",
 		"prNumber", prNumber,
@@ -796,19 +794,14 @@ func getDiggerConfigForPR(gh utils.GithubClientProvider, orgId uint, prLabels []
 	)
 
 	// Check if PR is merged
-	isMerged := false
-	isMerged, err = ghService.IsMerged(prNumber)
-	if err != nil {
-		slog.Warn("Could not check PR merge status",
-			"prNumber", prNumber,
-			"repoFullName", repoFullName,
-			"error", err,
-		)
+	var isMerged bool
+	if len(current) > 0 {
+		isMerged = current[0].GetMerged()
 	} else {
-		slog.Debug("PR merge status checked",
-			"prNumber", prNumber,
-			"isMerged", isMerged,
-		)
+		isMerged, err = ghService.IsMerged(prNumber)
+		if err != nil {
+			slog.Warn("Could not check PR merge status", "repo", repoFullName, "pr", prNumber, "error", err)
+		}
 	}
 
 	// Load the config from the commit the jobs will run. A merged PR's branch
@@ -829,7 +822,7 @@ func getDiggerConfigForPR(gh utils.GithubClientProvider, orgId uint, prLabels []
 			)
 			return "", nil, nil, nil, nil, nil, nil, ErrBranchNotFoundPostMerge
 		}
-		
+
 		slog.Error("Error loading Digger config from repository",
 			"prNumber", prNumber,
 			"repoFullName", repoFullName,

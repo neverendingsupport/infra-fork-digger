@@ -12,7 +12,13 @@ A plan, apply or `digger lock` locks every project the PR impacts. A comment wit
 
 Within a repository, only one PR takes locks at a time, so two PRs that plan at the same moment can't both get the same project. If another PR is still taking its locks after a minute, the request fails with a message to try again.
 
-A PR releases its locks when it's closed or merged, converted to draft (with `allow_draft_prs: false`), or on `digger unlock`. If a closed PR still holds a lock, Digger releases it the next time another PR takes that project.
+On GitHub, a close or merge can release the PR's locks after its provider jobs have stopped. If GitHub already deleted the branch, Digger reads the workflow policy from the PR's recorded head. Digger records a signed close before acknowledging it. When the close authorizes an unlock, the backend records the existing lock rows and retries after the final workflow stops, even across a restart. A competing PR sees the existing holder until cleanup succeeds.
+
+For a manual retry, post `digger unlock` on the original PR after its jobs stop. Use `digger unlock -p example` to release one project. The author needs repository write access or an App identity allowed by the Digger configuration. Digger reports how many locks it released. It keeps the locks if a job is still executable, GitHub cannot verify the current workflow attempt, or an older job lacks attributable run and token records. The project lock stays with the original PR while that evidence is missing.
+
+Lock release revokes the affected jobs' CLI credentials so GitHub reruns cannot resume them. Drain all older GitHub webhook and job callback handlers before upgrading or rolling back this behavior. Their handlers share the same database, and older releases can still take a closed PR's lock based on the GitHub state. Once a job credential is revoked, a later rollback still refuses that credential.
+
+A converted-to-draft event follows the configured draft workflow and keeps locks for active jobs. Backendless and other CI integrations use their existing lock handling.
 
 In backendless mode, each project's job takes its own lock as it runs, so two PRs can still each hold part of what the other needs. Run `digger unlock` on one of them to clear it.
 

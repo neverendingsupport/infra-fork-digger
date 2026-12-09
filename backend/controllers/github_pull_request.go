@@ -39,7 +39,8 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		}
 	}()
 
-	if os.Getenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS") == "1" {
+	lifecycleOnly := os.Getenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS") == "1"
+	if lifecycleOnly && payload.GetAction() != "closed" {
 		slog.Debug("Ignoring pull request event as DIGGER_IGNORE_PULL_REQUEST_EVENTS is set")
 		return nil
 	}
@@ -136,14 +137,49 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		return fmt.Errorf("error getting organisation")
 	}
 
-	diggerYmlStr, ghService, config, projectsGraph, _, configSha, changedFiles, err := getDiggerConfigForPR(gh, organisationId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, prNumber)
+	ctx := context.Background()
+	workDB, releasePRWork, err := acquirePRWork(ctx, organisationId, repoFullName, prNumber)
 	if err != nil {
-		if errors.Is(err, ErrBranchNotFoundPostMerge) {
-			slog.Info("Branch deleted post-merge, no action needed",
-				"prNumber", prNumber,
-				"repoFullName", repoFullName,
-			)
+		return err
+	}
+	defer releasePRWork()
+	repoID := payload.GetRepo().GetID()
+	live, err := readPRWorkState(ctx, ghService, repoFullName, repoID, prNumber)
+	if err != nil {
+		return err
+	}
+	scope := models.PRUnlockScope{OrganisationID: organisationId, InstallationID: installationId, Repo: repoFullName, Number: prNumber}
+	if action == "closed" {
+		if !samePRClosure(payload.GetPullRequest(), live) {
+			slog.Info("Ignoring stale PR close", "repo", repoFullName, "pr", prNumber)
 			return nil
+		}
+		if lifecycleOnly {
+			return releaseDeletedBranchClose(ctx, workDB, ghService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), true, &commentReporterManager)
+		}
+		deleted, err := prHeadBranchDeleted(ctx, ghService, live)
+		if err != nil {
+			return reportPRUnlock(&commentReporterManager, 0, err)
+		}
+		if deleted {
+			return releaseDeletedBranchClose(ctx, workDB, ghService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), lifecycleOnly, &commentReporterManager)
+		}
+	} else if live.GetState() != "open" {
+		slog.Info("Ignoring work for a closed PR", "repo", repoFullName, "pr", prNumber, "action", action)
+		return nil
+	}
+
+	diggerYmlStr, ghService, config, projectsGraph, _, configSha, changedFiles, err := getDiggerConfigForPR(gh, organisationId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, prNumber, live)
+	if err != nil {
+		if action == "closed" {
+			// The head ref can disappear between the initial existence
+			// observation and config checkout.
+			originalService, _, serviceErr := utils.GetGithubService(gh, installationId, repoFullName, repoOwner, repoName)
+			if serviceErr == nil {
+				if deleted, branchErr := prHeadBranchDeleted(ctx, originalService, live); branchErr == nil && deleted {
+					return releaseDeletedBranchClose(ctx, workDB, originalService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), lifecycleOnly, &commentReporterManager)
+				}
+			}
 		}
 
 		// Check if the error is due to missing digger config and the app is installed for all repos
@@ -396,8 +432,22 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		}
 	}
 
+	if *diggerCommand == scheduler.DiggerCommandUnlock {
+		if action == "closed" {
+			count, err := finishOrRetryPRUnlock(ctx, workDB, ghService, scope, repoID, live, 0)
+			return reportPRUnlock(&commentReporterManager, count, err)
+		}
+		// Another push may change the head while the PR remains a draft.
+		current, err := readPRWorkState(ctx, ghService, repoFullName, repoID, prNumber)
+		if err != nil || current.GetState() != "open" || !current.GetDraft() {
+			return nil
+		}
+		count, err := releaseStoppedPRLocks(ctx, workDB, ghService, scope, repoID, current)
+		return reportPRUnlock(&commentReporterManager, count, err)
+	}
+
 	// perform locking/unlocking in backend
-	if err := locking2.PerformPRLockingActionWithCheck(config, organisationId, ghService, repoFullName, prNumber,
+	if err := locking2.PerformPRLockingActionOn(workDB, config, organisationId, githubExplicitLockRelease{ghService}, repoFullName, prNumber,
 		impactedProjects, *diggerCommand, readyLockAdmission(ghService.Client, repoOwner, repoName, ready)); err != nil {
 		if errors.Is(err, errReadyOccurrenceChanged) {
 			return err
@@ -419,27 +469,7 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		return fmt.Errorf("failed to perform lock action: %v", err)
 	}
 
-	// remove any dangling locks which are no longer in the list of impacted projects
-	if *diggerCommand == scheduler.DiggerCommandUnlock {
-		err := models.DB.DeleteAllLocksAcquiredByPR(prNumber, repoFullName, organisationId)
-		if err != nil {
-			slog.Error("Failed to delete locks",
-				"prNumber", prNumber,
-				"command", *diggerCommand,
-				"error", err,
-			)
-			commentReporterManager.UpdateComment(fmt.Sprintf(":x: Failed to delete locks: %v", err))
-			return fmt.Errorf("failed to delete locks: %v", err)
-		}
-	}
-
-	// if commands are locking or unlocking we don't need to trigger any jobs
-	if *diggerCommand == scheduler.DiggerCommandUnlock ||
-		*diggerCommand == scheduler.DiggerCommandLock {
-		slog.Info("Lock/unlock command completed successfully",
-			"prNumber", prNumber,
-			"command", *diggerCommand,
-		)
+	if *diggerCommand == scheduler.DiggerCommandLock {
 		commentReporterManager.UpdateComment(fmt.Sprintf(":white_check_mark: Command %v completed successfully", *diggerCommand))
 		return nil
 	}
@@ -598,7 +628,7 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		impactedJobsMap[job.ProjectName] = jobsSlice[i]
 	}
 
-	batchId, _, err := utils.ConvertJobsToDiggerJobs(*diggerCommand, reporterType, models.DiggerVCSGithub, organisationId, impactedJobsMap, impactedProjectsMap, projectsGraph, installationId, branch, prNumber, repoOwner, repoName, repoFullName, commitSha, &commentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobsCheckRunIdsMap, nil, ready)
+	batchId, _, err := utils.ConvertJobsToDiggerJobsOn(workDB, *diggerCommand, reporterType, models.DiggerVCSGithub, organisationId, impactedJobsMap, impactedProjectsMap, projectsGraph, installationId, branch, prNumber, repoOwner, repoName, repoFullName, commitSha, &commentId, diggerYmlStr, 0, aiSummaryCommentId, config.ReportTerraformOutputs, coverAllImpactedProjects, nil, batchCheckRunData, jobsCheckRunIdsMap, nil, ready)
 	if err != nil {
 		slog.Error("Error converting jobs to Digger jobs",
 			"prNumber", prNumber,
@@ -612,11 +642,12 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 		if batchId == nil {
 			return errors.New("Ready plan batch identity missing")
 		}
-		if err := models.DB.FinishReadyPlanBatch(context.Background(), ready, *batchId); err != nil {
+		if err := workDB.FinishReadyPlanBatch(context.Background(), ready, *batchId); err != nil {
 			return fmt.Errorf("finish Ready plan batch: %w", err)
 		}
 	}
 
+	releasePRWork()
 	releaseCommandLock()
 
 	slog.Info("Successfully created batch for jobs",

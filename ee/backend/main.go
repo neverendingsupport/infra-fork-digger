@@ -109,7 +109,7 @@ func main() {
 	jobArtefactsGroup.GET("/", controllers.DownloadJobArtefact)
 
 	port := config.GetPort()
-	bootstrap.Serve(r, port)
+	bootstrap.Serve(r, port, diggerController.RunPRLockCleanupRetries)
 }
 
 // registerGetSpec adds /get-spec. The handler creates a job token for the

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -59,7 +60,7 @@ func TestPlanContextObservesLocksBeforeJobCreation(t *testing.T) {
 		status, body := 200, "{}"
 		switch {
 		case strings.HasSuffix(path, "/pulls/2"):
-			body = fmt.Sprintf(`{"number":2,"state":"open","merged":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base"}}`, head)
+			body = fmt.Sprintf(`{"number":2,"state":"open","merged":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base","repo":{"id":%d,"full_name":%q}}}`, head, event.GetRepo().GetID(), event.GetRepo().GetFullName())
 		case strings.HasSuffix(path, "/pulls/2/files"):
 			body = `[{"filename":"dev/main.tf"}]`
 		case strings.HasSuffix(path, "/issues/2"):
@@ -68,6 +69,8 @@ func TestPlanContextObservesLocksBeforeJobCreation(t *testing.T) {
 			status = 404
 		case strings.HasSuffix(path, "/contents/digger.yml"):
 			body = fmt.Sprintf(`{"type":"file","encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(config)))
+		case strings.Contains(path, "/collaborators/") && strings.HasSuffix(path, "/permission"):
+			body = `{"permission":"write"}`
 		case strings.HasSuffix(path, "/reviews"), strings.HasSuffix(path, "/teams"):
 			body = "[]"
 		case strings.HasSuffix(path, "/comments"), strings.Contains(path, "/issues/comments/"):
@@ -133,6 +136,26 @@ func TestPlanContextObservesLocksBeforeJobCreation(t *testing.T) {
 	deliver("digger unlock -p dev")
 	waitRejectionWebhook(t)
 	require.Equal(t, "unlocked", observe().State)
+	originalUnlock := event.Comment.GetID()
+	deliver("digger lock -p dev")
+	waitRejectionWebhook(t)
+	reacquired := observe()
+	assertHeld(reacquired)
+	require.NotEqual(t, manual.Owners[0].RowID, reacquired.Owners[0].RowID)
+	event.Comment.ID = github.Int64(originalUnlock)
+	event.Comment.Body = github.String("digger unlock -p dev")
+	sendRejectionWebhook(t, provider.webhookSecret, controller, "issue_comment", "1", &event)
+	waitRejectionWebhook(t)
+	require.Equal(t, reacquired, observe(), "same manual delivery can't release a replacement row held by the same PR")
+	event.Comment.ID = github.Int64(originalUnlock + 10)
+	for _, command := range []string{"digger unlock garbage", "digger unlock --layer -2", "digger unlock -p ''"} {
+		deliver(command)
+		waitRejectionWebhook(t)
+		require.Equal(t, reacquired, observe(), command)
+	}
+	deliver("digger unlock -p dev")
+	waitRejectionWebhook(t)
+	require.Equal(t, "unlocked", observe().State)
 
 	deliver("digger plan -p dev")
 	select {
@@ -144,10 +167,21 @@ func TestPlanContextObservesLocksBeforeJobCreation(t *testing.T) {
 	assertHeld(pending)
 	require.NotEqual(t, manual.Owners[0].RowID, pending.Owners[0].RowID)
 	assertNoJobs()
+
+	// The signed plan holds its PR session after taking the project lock but
+	// before a batch exists. The normal unlock must wait across this window.
+	deliver("digger unlock -p dev")
+	contender, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, _, err = db.AcquirePRWorkFence(contender, org.ID, repo.RepoFullName, prNumber)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, pending, observe())
+	assertNoJobs()
 	close(release)
 	released = true
 	waitRejectionWebhook(t)
 	require.Len(t, ci.runs, 1)
+	require.Equal(t, pending, observe(), "unlock retained the now-accepted executable plan")
 
 	var batch models.DiggerBatch
 	require.NoError(t, db.GormDB.First(&batch).Error)

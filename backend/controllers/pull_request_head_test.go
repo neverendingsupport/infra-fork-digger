@@ -18,6 +18,7 @@ import (
 	"github.com/diggerhq/digger/libs/scheduler"
 	"github.com/diggerhq/digger/libs/spec"
 	"github.com/google/go-github/v61/github"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -85,7 +86,7 @@ func (h *pullRequestHeadHarness) respond(r *http.Request) (*http.Response, error
 		if h.headAfter != "" && h.pullsReads > 1 {
 			sha = h.headAfter
 		}
-		body = fmt.Sprintf(`{"number":2,"draft":%t,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base-sha"}}`, h.draft, sha)
+		body = fmt.Sprintf(`{"number":2,"state":"open","draft":%t,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base-sha","repo":{"id":71,"full_name":"owner/repo"}}}`, h.draft, sha)
 	case strings.HasSuffix(r.URL.Path, "/pulls/2/files"):
 		body = `[{"filename":"dev/main.tf"}]`
 	case strings.HasSuffix(r.URL.Path, "/pulls/2/merge"), strings.HasSuffix(r.URL.Path, "/issues/2"):
@@ -136,7 +137,7 @@ func (h *pullRequestHeadHarness) event(action, payloadSha string, payloadDraft b
 			Base:  &github.PullRequestBranch{Ref: github.String("main")},
 		},
 		Repo: &github.Repository{
-			Name: github.String("repo"), FullName: github.String("owner/repo"), Owner: &github.User{Login: github.String("owner")},
+			ID: github.Int64(71), Name: github.String("repo"), FullName: github.String("owner/repo"), Owner: &github.User{Login: github.String("owner")},
 			CloneURL: github.String(h.cloneURL), DefaultBranch: github.String("main"),
 		},
 		Installation: &github.Installation{ID: github.Int64(77)},
@@ -185,9 +186,22 @@ func TestPullRequestEventSkipsWhenHeadMovesDuringConfigLoad(t *testing.T) {
 
 func TestPullRequestEventUnlocksWhenHeadMovesDuringConfigLoad(t *testing.T) {
 	h := newPullRequestHeadHarness(t)
+	db := CommandPostgresDB(t)
+	previous := models.DB
+	models.DB = db
+	t.Cleanup(func() { models.DB = previous })
+	org := models.Organisation{Name: "draft-locks", ExternalId: "draft-locks", ExternalSource: "test"}
+	require.NoError(t, db.GormDB.Create(&org).Error)
+	_, err := db.CreateGithubInstallationLink(&org, 77)
+	require.NoError(t, err)
+	_, err = db.CreateGithubAppInstallation(77, 1, "owner", 1, "owner/repo")
+	require.NoError(t, err)
+	require.NoError(t, db.GormDB.Create(&models.Repo{Name: "repo", RepoFullName: "owner/repo", OrganisationID: org.ID,
+		GithubAppId: 1, GithubAppInstallationId: 77}).Error)
+	h.orgID = org.ID
 	h.headAfter = staleSha
 	h.draft = true
-	_, err := models.DB.CreateDiggerLock("owner/repo#dev", 2, h.orgID)
+	_, err = models.DB.CreateDiggerLock("owner/repo#dev", 2, h.orgID)
 	require.NoError(t, err)
 
 	h.send("converted_to_draft", h.headSha, true)
@@ -195,6 +209,24 @@ func TestPullRequestEventUnlocksWhenHeadMovesDuringConfigLoad(t *testing.T) {
 	var locks []models.DiggerLock
 	require.NoError(t, models.DB.GormDB.Find(&locks).Error)
 	require.Empty(t, locks, "the push's event won't release a draft's locks, so this one must")
+	require.Empty(t, h.ci.runs)
+
+	h.headAfter = ""
+	batch := models.DiggerBatch{ID: uuid.New(), VCS: models.DiggerVCSGithub, PrNumber: 2, RepoFullName: "owner/repo",
+		GithubInstallationId: 77, CommitSha: h.headSha, BatchType: scheduler.DiggerCommandApply}
+	require.NoError(t, db.GormDB.Create(&batch).Error)
+	token, err := db.CreateDiggerJobToken(org.ID)
+	require.NoError(t, err)
+	job, err := db.CreateDiggerJob(batch.ID, serializedJobSpecWithToken(t, token.Value), "digger_workflow.yml", nil, nil, "lazy", "dev")
+	require.NoError(t, err)
+	require.NoError(t, db.GormDB.Model(job).Update("status", scheduler.DiggerJobStarted).Error)
+	active, err := db.CreateDiggerLock("owner/repo#dev", 2, org.ID)
+	require.NoError(t, err)
+	err = handlePullRequestEvent(h.provider, h.event("converted_to_draft", h.headSha, true), h.ci, 1)
+	require.ErrorIs(t, err, models.ErrPRUnlockWorkUnverified)
+	stillHeld, err := db.GetDiggerLock("owner/repo#dev")
+	require.NoError(t, err)
+	require.Equal(t, active.ID, stillHeld.ID)
 	require.Empty(t, h.ci.runs)
 }
 

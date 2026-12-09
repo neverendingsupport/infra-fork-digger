@@ -726,7 +726,11 @@ func (d DiggerController) SetJobStatusForProject(c *gin.Context) {
 	} else {
 		candidate.PRCommentId = nil
 	}
-	job, err = models.DB.AcceptDiggerJobCallback(&candidate, org.ID)
+	if access == models.CliJobAccessType {
+		job, err = models.DB.AcceptDiggerJobTokenCallback(&candidate, org.ID, c.GetString(middleware.JOB_TOKEN_KEY))
+	} else {
+		job, err = models.DB.AcceptDiggerJobCallback(&candidate, org.ID)
+	}
 	if err != nil {
 		code := http.StatusInternalServerError
 		if errors.Is(err, models.ErrDiggerJobCallbackForbidden) {

@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -50,6 +51,10 @@ func handleCheckRunActionEvent(gh utils.GithubClientProvider, identifier string,
 		}
 	}
 
+	if checkRunBatch == nil || checkRunBatch.RepoFullName != repoFullName || checkRunBatch.VCS != models.DiggerVCSGithub ||
+		payload.GetInstallation().GetID() != checkRunBatch.GithubInstallationId {
+		return fmt.Errorf("check-run action does not identify this repository installation")
+	}
 	installationId := checkRunBatch.GithubInstallationId
 	prNumber := checkRunBatch.PrNumber
 	commitSha := checkRunBatch.CommitSha
@@ -82,7 +87,21 @@ func handleCheckRunActionEvent(gh utils.GithubClientProvider, identifier string,
 		return fmt.Errorf("error getting ghService to post error comment")
 	}
 
-	prBranchName, _, _, _, err := ghService.GetBranchName(prNumber)
+	ctx := context.Background()
+	workDB, releasePRWork, err := acquirePRWork(ctx, orgId, repoFullName, prNumber)
+	if err != nil {
+		return err
+	}
+	defer releasePRWork()
+	live, err := readPRWorkState(ctx, ghService, repoFullName, payload.GetRepo().GetID(), prNumber)
+	if err != nil {
+		return err
+	}
+	if live.GetState() != "open" || live.GetHead().GetSHA() != commitSha {
+		slog.Info("Ignoring stale check-run apply", "repo", repoFullName, "pr", prNumber)
+		return nil
+	}
+	prBranchName := live.GetHead().GetRef()
 
 	diggerYmlStr, ghService, config, projectsGraph, err := GetDiggerConfigForBranchOrSha(gh, installationId, repoFullName, repoOwner, repoName, cloneUrl, prBranchName, commitSha, nil, nil)
 	if err != nil {
@@ -133,7 +152,8 @@ func handleCheckRunActionEvent(gh utils.GithubClientProvider, identifier string,
 		return fmt.Errorf("error setting status for PR: %v", err)
 	}
 
-	batchId, _, err := utils.ConvertJobsToDiggerJobs(
+	batchId, _, err := utils.ConvertJobsToDiggerJobsOn(
+		workDB,
 		scheduler.DiggerCommandApply,
 		reporterType,
 		"github",
@@ -166,6 +186,7 @@ func handleCheckRunActionEvent(gh utils.GithubClientProvider, identifier string,
 		)
 		return fmt.Errorf("error converting jobs")
 	}
+	releasePRWork()
 	releaseCommandLock()
 
 	ciBackend, err := ciBackendProvider.GetCiBackend(

@@ -77,7 +77,7 @@ func TestCommandRejectionSignedWebhookAndGET(t *testing.T) {
 			if changeHeadDuringCheck.Load() && changingHeadReads.Add(1) > 1 {
 				observedHead = originalHead
 			}
-			body = fmt.Sprintf(`{"number":2,"merged":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base","repo":{"id":%d,"full_name":%q}},"mergeable":%t,"mergeable_state":%q}`, observedHead, event.Repo.GetID(), repo.RepoFullName, ok, state)
+			body = fmt.Sprintf(`{"number":2,"state":"open","merged":false,"head":{"ref":"feature","sha":%q},"base":{"ref":"main","sha":"base","repo":{"id":%d,"full_name":%q}},"mergeable":%t,"mergeable_state":%q}`, observedHead, event.Repo.GetID(), repo.RepoFullName, ok, state)
 		case strings.HasSuffix(path, "/issues/2"):
 			body = `{"number":2,"pull_request":{"url":"https://fixture.invalid/pulls/2"}}`
 		case strings.HasSuffix(path, "/pulls/2/files"):
@@ -241,7 +241,7 @@ func TestCommandRejectionSignedWebhookAndGET(t *testing.T) {
 	require.NoError(t, db.GormDB.Model(&selected).Update("status", selected.Status).Error)
 	actions := utils.GetActionsForBatch(&selected)
 	require.Len(t, actions, 1)
-	button := &github.CheckRunEvent{Action: github.String("requested_action"), Repo: event.Repo, Sender: event.Sender, CheckRun: &github.CheckRun{ID: github.Int64(1001)}, RequestedAction: &github.RequestedAction{Identifier: actions[0].Identifier}}
+	button := &github.CheckRunEvent{Action: github.String("requested_action"), Repo: event.Repo, Sender: event.Sender, Installation: event.Installation, CheckRun: &github.CheckRun{ID: github.Int64(1001)}, RequestedAction: &github.RequestedAction{Identifier: actions[0].Identifier}}
 	send(DiggerController{GithubClientProvider: provider, CiBackendProvider: independentCI}, "check_run", "1", button)
 	wait()
 	require.Len(t, independentCI.runs, 1)

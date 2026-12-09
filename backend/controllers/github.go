@@ -127,6 +127,11 @@ func (d DiggerController) GithubAppWebHook(c *gin.Context) {
 		})
 
 	case *github.PullRequestEvent:
+		if err := stageSignedPRClose(c.Request.Context(), event, appId64); err != nil {
+			slog.Error("Could not persist signed PR close", "repo", event.GetRepo().GetFullName(), "pr", event.GetPullRequest().GetNumber(), "error", err)
+			c.String(http.StatusServiceUnavailable, "Could not record PR close")
+			return
+		}
 		slog.Info("Processing PullRequestEvent",
 			"action", event.GetAction(),
 			"repo", event.GetRepo().GetFullName(),

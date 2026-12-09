@@ -123,6 +123,7 @@ func TestPlanContextParityAtWebhookLockBoundary(t *testing.T) {
 			}
 			h.cloneURL, h.headSha = commandPipelineCheckout(t, config)
 			repo, pr := scopeTestPR(h.headSha)
+			repo.ID = github.Int64(71) // Match the signed webhook and its current-PR response.
 			files := []*github.CommitFile{
 				{Filename: github.String("shared/network/main.tf"), Status: github.String("modified")},
 				{Filename: github.String("elsewhere/moved.tf"), PreviousFilename: github.String("previous/file.tf"), Status: github.String("renamed")},

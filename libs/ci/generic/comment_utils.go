@@ -3,9 +3,9 @@ package generic
 import (
 	"flag"
 	"fmt"
+	"github.com/google/shlex"
 	"strconv"
 	"strings"
-	"github.com/google/shlex"
 )
 
 type CommentParts struct {
@@ -51,6 +51,17 @@ func (s *singleUseInt) Set(v string) error {
 // validates that the right number of flags are specified
 // Does not validate the "digger plan" part of the command that is left to a prior function
 func ParseDiggerCommentFlags(comment string) (*CommentParts, bool, error) {
+	return parseDiggerCommentFlags(comment, false)
+}
+
+// ParseDiggerUnlockFlags consumes the whole command. An invalid selector
+// cannot turn an unlock into a request for every project.
+func ParseDiggerUnlockFlags(comment string) (*CommentParts, error) {
+	parts, _, err := parseDiggerCommentFlags(comment, true)
+	return parts, err
+}
+
+func parseDiggerCommentFlags(comment string, unlock bool) (*CommentParts, bool, error) {
 	comment = strings.TrimSpace(comment)
 
 	args, err := shlex.Split(comment)
@@ -61,6 +72,10 @@ func ParseDiggerCommentFlags(comment string) (*CommentParts, bool, error) {
 
 	if len(args) < 2 {
 		return nil, false, fmt.Errorf("incorrect operation specified: (%v) err: %v", comment, err)
+	}
+
+	if unlock && (!strings.EqualFold(args[0], "digger") || !strings.EqualFold(args[1], "unlock")) {
+		return nil, false, fmt.Errorf("expected digger unlock")
 	}
 
 	fs := flag.NewFlagSet("digger", flag.ContinueOnError)
@@ -82,6 +97,17 @@ func ParseDiggerCommentFlags(comment string) (*CommentParts, bool, error) {
 	err = fs.Parse(args[2:])
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to parse input %v", comment)
+	}
+
+	if unlock {
+		if len(fs.Args()) != 0 || (layer.seen && layer.val < 0) {
+			return nil, false, fmt.Errorf("invalid unlock arguments")
+		}
+		for _, selector := range append(projects, directories...) {
+			if strings.TrimSpace(selector) == "" {
+				return nil, false, fmt.Errorf("empty unlock selector")
+			}
+		}
 	}
 
 	// ❗ Disallow mixing --layer with -p or -d

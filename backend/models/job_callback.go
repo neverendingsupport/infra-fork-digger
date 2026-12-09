@@ -7,6 +7,7 @@ import (
 	"github.com/diggerhq/digger/libs/scheduler"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 )
 
 var ErrDiggerJobTransitionConflict = errors.New("stale, conflicting or unattributed job callback")
@@ -16,6 +17,19 @@ var ErrDiggerJobCallbackForbidden = errors.New("job callback outside organisatio
 // under the same batch/job lock order as dependency retirement. No handler save
 // may later overwrite a different accepted callback revision.
 func (db *Database) AcceptDiggerJobCallback(reported *DiggerJob, orgID uint) (*DiggerJob, error) {
+	return db.acceptDiggerJobCallback(reported, orgID, "")
+}
+
+// AcceptDiggerJobTokenCallback repeats the persisted capability check after
+// locking the job, so a request authenticated before revocation cannot start.
+func (db *Database) AcceptDiggerJobTokenCallback(reported *DiggerJob, orgID uint, token string) (*DiggerJob, error) {
+	if token == "" {
+		return nil, ErrDiggerJobCallbackForbidden
+	}
+	return db.acceptDiggerJobCallback(reported, orgID, token)
+}
+
+func (db *Database) acceptDiggerJobCallback(reported *DiggerJob, orgID uint, token string) (*DiggerJob, error) {
 	var saved DiggerJob
 	err := db.GormDB.Transaction(func(tx *gorm.DB) error {
 		var batch DiggerBatch
@@ -24,6 +38,17 @@ func (db *Database) AcceptDiggerJobCallback(reported *DiggerJob, orgID uint) (*D
 		}
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&saved, "id = ? AND digger_job_id = ? AND batch_id = ?", reported.ID, reported.DiggerJobID, reported.BatchID).Error; err != nil {
 			return err
+		}
+		if token != "" {
+			var capability JobToken
+			quiet := tx.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+			err := quiet.Where("value = ? AND organisation_id = ? AND type = ? AND expiry > ?", token, orgID, CliJobAccessType, time.Now()).First(&capability).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrDiggerJobCallbackForbidden
+			}
+			if err != nil {
+				return err
+			}
 		}
 		if saved.DependencyRetiredAt != nil {
 			return ErrDiggerJobRetired
