@@ -24,6 +24,7 @@ import (
 	"github.com/diggerhq/digger/backend/middleware"
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/backend/utils"
+	"github.com/diggerhq/digger/libs/digger_config"
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/go-github/v61/github"
@@ -465,6 +466,19 @@ func TestPlanContextRegisteredAPI(t *testing.T) {
 		require.Equal(t, []planContextProject{{Name: "alpha", Resource: "owner/repo#alpha"}}, body.PlanScope.Projects)
 		require.Equal(t, []models.PlanContextLock{{Project: "alpha", Resource: "owner/repo#alpha", State: "held",
 			Owners: []models.PlanContextLockOwner{{RowID: active.ID, PRNumber: planContextAPITestOwnerPR}}}}, body.Locks.Resources)
+	})
+
+	t.Run("repository lock scope keeps the plan's projects", func(t *testing.T) {
+		config := strings.Replace(planContextAPITestConfig, "pr_locks: true", "pr_locks: true\nlock_scope: repository", 1)
+		f := setup(t, &planContextAPITestGitHub{config: config})
+		query := planContextAPITestQuery()
+		query.Set("project", "alpha")
+		w := f.request(http.MethodGet, "2", query.Encode(), nil)
+		planContextAPITestError(t, w, http.StatusOK, "")
+		var body planContextResponse
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		require.Equal(t, digger_config.LockScopeRepository, body.Locking.Scope)
+		require.Equal(t, []planContextProject{{Name: "alpha", Resource: "owner/repo#alpha"}}, body.PlanScope.Projects)
 	})
 
 	for _, count := range []int{512, 513} {

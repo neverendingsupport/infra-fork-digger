@@ -314,7 +314,7 @@ func TestPlanLockRejectionSignedWebhookAndGET(t *testing.T) {
 			return transport.RoundTrip(r)
 		})}
 		gh := &ghci.GithubService{Client: github.NewClient(client), Owner: "example", RepoName: "infra"}
-		err := performCommentPlanLocks(ctx, &event, org.ID, 1, gh, head, true, projects, proposed)
+		err := performCommentPlanLocks(ctx, &event, org.ID, 1, gh, head, &digger_config.DiggerConfig{PrLocks: true}, projects, proposed)
 		cancel()
 		require.True(t, cancelledRequest)
 		if number == 4 {
