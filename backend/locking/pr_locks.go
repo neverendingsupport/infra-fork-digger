@@ -51,15 +51,18 @@ func PerformPRLockingActionOn(db *models.Database, config *digger_config.DiggerC
 				return err
 			}
 		}
-		return PerformProjectLocks(tx, orgId, ciService, repoFullName, prNumber, projects, command)
+		return PerformProjectLocks(tx, config, orgId, ciService, repoFullName, prNumber, projects, command)
 	})
 }
 
-// PerformProjectLocks uses the caller's repository lock transaction.
-func PerformProjectLocks(tx *models.Database, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand) error {
+// PerformProjectLocks uses the caller's repository lock transaction. It acts
+// on config.LockProjects(projects), which is every project under repository
+// scope.
+func PerformProjectLocks(tx *models.Database, config *digger_config.DiggerConfig, orgId uint, ciService ci.PullRequestService, repoFullName string, prNumber int, projects []digger_config.Project, command scheduler.DiggerCommand) error {
 	if _, github := ciService.(*githubci.GithubService); github {
 		ciService = githubExplicitLockRelease{ciService}
 	}
+	projects = config.LockProjects(projects)
 	locks := make([]locking.PullRequestLock, 0, len(projects))
 	for _, project := range projects {
 		locks = append(locks, locking.PullRequestLock{

@@ -41,8 +41,8 @@ The versioned JSON includes these fields.
 | `pull_request` | `number`, `head_sha`, `base_sha` and `base_ref`. |
 | `inputs` | `trigger`, PR-event `action` when used, nullable `project_selector`, `config_identity` (head, path and blob), `config_digest` and `fingerprint`. `trigger_applicable` and optional `suppression_reason` cover the modeled trigger conditions. |
 | `plan_scope` | `complete: true`, `meaning: "project_lock_candidates"`, and sorted `projects` containing `name` and exact `resource`. A complete empty array means the supported plan context selects zero projects. |
-| `pr_locking` | `enabled` from the evaluated configuration and `backend: "backend_db"`. A disabled policy can still have stored rows. |
-| `locks` | `complete: true` means every requested key has an entry in `resources`. Each entry has `project`, `resource`, `state`, `owners` and, when inconclusive, `reason`. |
+| `pr_locking` | `enabled` and `scope` from the evaluated configuration, and `backend: "backend_db"`. `scope` is `project` or `repository`. With `repository`, a plan that selects any project also locks every other configured project, but `plan_scope` still lists only the selected projects. A disabled policy can still have stored rows. |
+| `locks` | `complete: true` means every requested key has an entry in `resources`. Each entry has `project`, `resource`, `state`, `owners` and, when inconclusive, `reason`. The requested keys are the `plan_scope` projects and any `extra_project` names. To see a conflict on another project under `repository` scope, pass every configured project as `extra_project`. |
 
 A Ready preview on a draft describes the conditional post-Ready scope on the same head. A suppression reason can be `draft_pr`, `draft_updates_already_plan`, `pull_request_events_disabled` or `project_limit`. A future rebase or ref update needs another read on its published SHA.
 

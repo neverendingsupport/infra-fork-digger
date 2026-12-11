@@ -27,6 +27,7 @@ const (
 type planContextScopeResult struct {
 	Projects                                  []string
 	LockingEnabled                            bool
+	LockScope                                 digger_config.LockScope
 	Fingerprint, ConfigIdentity, ConfigDigest string
 	TriggerApplicable                         bool
 	SuppressionReason                         string
@@ -163,7 +164,7 @@ func planScopeFromConfig(ctx context.Context, raw []byte, files []string, repo *
 	if err != nil {
 		return nil, scopeUnsupported("unsupported_configuration")
 	}
-	result = &planContextScopeResult{Projects: make([]string, 0, len(projects)), LockingEnabled: cfg.PrLocks, TriggerApplicable: true}
+	result = &planContextScopeResult{Projects: make([]string, 0, len(projects)), LockingEnabled: cfg.PrLocks, LockScope: cfg.LockScope, TriggerApplicable: true}
 	if prTarget == nil {
 		comment := "digger plan"
 		if selector != "" {
