@@ -41,7 +41,7 @@ type PRUnlockRun struct {
 	Project         string
 	WorkflowRunID   int64
 	WorkflowAttempt int64
-	HeadSHA         string
+	HeadBranch      string
 	WorkflowPath    string
 }
 
@@ -76,6 +76,7 @@ type prUnlockJob struct {
 	WorkflowRunAttempt              int64
 	WorkflowFile                    string
 	ProtectedWorkflowCommit         string
+	ProtectedWorkflowRunID          int64
 	CallbackRevision                int64
 }
 
@@ -143,7 +144,7 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 	otherInstallations := db.Unscoped().Model(&GithubAppInstallationLink{}).Select("github_installation_id").
 		Where("organisation_id <> ?", scope.OrganisationID)
 	var batches []DiggerBatch
-	query := db.Unscoped().Select("id", "commit_sha", "github_installation_id", "vcs").
+	query := db.Unscoped().Select("id", "branch_name", "github_installation_id", "vcs").
 		Where("repo_full_name = ? AND pr_number = ?", scope.Repo, scope.Number).
 		Where("github_installation_id IN (?) OR github_installation_id NOT IN (?)", installations, otherInstallations).
 		Order("id")
@@ -153,21 +154,23 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 	if err := query.Find(&batches).Error; err != nil {
 		return nil, err
 	}
-	heads := make(map[string]string, len(batches))
+	branches := make(map[string]string, len(batches))
 	for _, batch := range batches {
 		if batch.VCS != DiggerVCSGithub || batch.GithubInstallationId != scope.InstallationID {
 			return nil, ErrPRUnlockWorkUnverified
 		}
 		batchID := batch.ID.String()
 		snapshot.Batches = append(snapshot.Batches, batchID)
-		heads[batchID] = batch.CommitSha
+		// Digger dispatches by branch and GitHub resolves it when the run
+		// starts, so check the branch, not the batch commit (#93).
+		branches[batchID] = batch.BranchName
 	}
-	if len(heads) == 0 {
+	if len(branches) == 0 {
 		return &snapshot, nil
 	}
 
 	query = db.Unscoped().Model(&DiggerJob{}).
-		Select("id", "batch_id", "project_name", "status", "workflow_run_id", "workflow_run_attempt", "workflow_file", "protected_workflow_commit", "callback_revision",
+		Select("id", "batch_id", "project_name", "status", "workflow_run_id", "workflow_run_attempt", "workflow_file", "protected_workflow_commit", "protected_workflow_run_id", "callback_revision",
 			"digger_job_id", "workflow_dispatch_started_at", "workflow_run_url", "dependency_retired_at",
 			"dependency_retirement_operation_id", "dispatch_protocol_version", "dependency_failure_job_id").
 		Where("batch_id IN ?", snapshot.Batches).Order("batch_id, id")
@@ -177,7 +180,7 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 	if err := query.Find(&snapshot.jobs).Error; err != nil {
 		return nil, err
 	}
-	withJobs := make(map[string]struct{}, len(heads))
+	withJobs := make(map[string]struct{}, len(branches))
 	var neverDispatched []string
 	for _, job := range snapshot.jobs {
 		withJobs[job.BatchID] = struct{}{}
@@ -188,19 +191,23 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 			neverDispatched = append(neverDispatched, job.DiggerJobID)
 			continue
 		}
-		head, file := heads[job.BatchID], job.WorkflowFile
+		branch, file := branches[job.BatchID], job.WorkflowFile
 		if job.ProtectedWorkflowCommit != "" {
-			head, file = job.ProtectedWorkflowCommit, config.SandboxWorkflowFile
+			// GitHub's dispatch receipt names the protected run.
+			if job.WorkflowRunID != job.ProtectedWorkflowRunID {
+				return nil, ErrPRUnlockWorkUnverified
+			}
+			branch, file = config.SandboxWorkflowBranch, config.SandboxWorkflowFile
 		}
 		if (job.Status != scheduler.DiggerJobSucceeded && job.Status != scheduler.DiggerJobFailed) ||
-			job.WorkflowRunID <= 0 || job.WorkflowRunAttempt <= 0 || head == "" ||
+			job.WorkflowRunID <= 0 || job.WorkflowRunAttempt <= 0 || branch == "" ||
 			file == "" || path.Base(file) != file ||
 			(!strings.HasSuffix(file, ".yml") && !strings.HasSuffix(file, ".yaml")) {
 			return nil, ErrPRUnlockWorkUnverified
 		}
 		snapshot.Runs = append(snapshot.Runs, PRUnlockRun{
 			BatchID: job.BatchID, JobID: job.ID, Project: job.ProjectName, WorkflowRunID: job.WorkflowRunID,
-			WorkflowAttempt: job.WorkflowRunAttempt, HeadSHA: head, WorkflowPath: ".github/workflows/" + file,
+			WorkflowAttempt: job.WorkflowRunAttempt, HeadBranch: branch, WorkflowPath: ".github/workflows/" + file,
 		})
 	}
 	if len(neverDispatched) > 0 {
@@ -214,7 +221,7 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 			return nil, ErrPRUnlockWorkUnverified
 		}
 	}
-	if len(withJobs) != len(heads) {
+	if len(withJobs) != len(branches) {
 		return nil, ErrPRUnlockWorkUnverified
 	}
 
