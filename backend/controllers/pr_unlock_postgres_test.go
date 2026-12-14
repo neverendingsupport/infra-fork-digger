@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/diggerhq/digger/backend/ci_backends"
+	"github.com/diggerhq/digger/backend/config"
 	backendlocking "github.com/diggerhq/digger/backend/locking"
 	"github.com/diggerhq/digger/backend/middleware"
 	"github.com/diggerhq/digger/backend/models"
@@ -32,6 +33,7 @@ import (
 
 const unlockFixtureSecret = "pr-unlock-fixture"
 const unlockFixtureRepo = "owner/repo"
+const unlockFixtureBranch = "gone"
 const unlockFixtureInstall = 23
 const unlockFixturePR = 2
 
@@ -41,6 +43,7 @@ func TestOwnedPRUnlockPostgres(t *testing.T) {
 		"live_work", "queued_child", "unreadable_work", "active_rerun",
 		"other_owner_replaces_lock", "unauthorized_manual", "shared_token",
 		"delayed_plan_recreated_branch", "delayed_check_action", "delayed_close_reopened", "opt_out", "comment_only", "merged_nondefault", "retired_child",
+		"other_branch_run", "protected_sandbox_run", "protected_lost_receipt",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newPRUnlockFixture(t)
@@ -97,6 +100,12 @@ func TestOwnedPRUnlockPostgres(t *testing.T) {
 			case "merged_nondefault":
 				fixture.pull.Base.Ref = github.String("release")
 				fixture.config += "workflows:\n  default:\n    workflow_configuration:\n      on_commit_to_default: [digger apply]\n"
+			case "other_branch_run":
+				fixture.runBranch = "elsewhere"
+			case "protected_sandbox_run":
+				fixture.bindProtectedRun(t, fixture.job.WorkflowRunID)
+			case "protected_lost_receipt":
+				fixture.bindProtectedRun(t, 0)
 			case "retired_child":
 				t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
 				fixture.setStatus(t, scheduler.DiggerJobFailed)
@@ -115,7 +124,8 @@ func TestOwnedPRUnlockPostgres(t *testing.T) {
 			fixture.deliver(t, event, command)
 			locks := fixture.lockIDs(t)
 			switch name {
-			case "merged_close", "unmerged_close", "manual", "comment_only", "merged_nondefault", "retired_child":
+			case "merged_close", "unmerged_close", "manual", "comment_only", "merged_nondefault", "retired_child",
+				"protected_sandbox_run":
 				require.Equal(t, fixture.controls, locks)
 				require.True(t, slices.ContainsFunc(fixture.reports, func(s string) bool { return strings.Contains(s, "released 2 project lock") }))
 				fixture.deliver(t, event, command)
@@ -153,6 +163,8 @@ type prUnlockFixture struct {
 	runError        bool
 	runStatus       string
 	runAttempt      int
+	runBranch       string
+	runPath         string
 	workflowReads   int
 	pullReads       int
 	hasBranch       bool
@@ -175,7 +187,8 @@ func newPRUnlockFixture(t *testing.T) *prUnlockFixture {
 	t.Cleanup(func() { models.DB = old })
 	f := &prUnlockFixture{
 		db: db, config: "pr_locks: true\nprojects:\n- name: alpha\n  dir: alpha\n- name: beta\n  dir: beta\n",
-		permission: "write", runStatus: "completed", runAttempt: 1,
+		permission: "write", runStatus: "completed", runAttempt: 1, runBranch: unlockFixtureBranch,
+		runPath: ".github/workflows/digger_workflow.yml",
 	}
 	f.org = models.Organisation{Name: "unlock-org", ExternalId: "unlock-org", ExternalSource: "test"}
 	require.NoError(t, db.GormDB.Create(&f.org).Error)
@@ -209,7 +222,7 @@ func newPRUnlockFixture(t *testing.T) *prUnlockFixture {
 	head := strings.Repeat("a", 40)
 	batch := models.DiggerBatch{ID: uuid.New(), VCS: models.DiggerVCSGithub,
 		RepoFullName: unlockFixtureRepo, RepoOwner: "owner", RepoName: "repo",
-		PrNumber: unlockFixturePR, GithubInstallationId: unlockFixtureInstall, CommitSha: head,
+		PrNumber: unlockFixturePR, GithubInstallationId: unlockFixtureInstall, CommitSha: head, BranchName: unlockFixtureBranch,
 		BatchType: scheduler.DiggerCommandApply}
 	require.NoError(t, db.GormDB.Create(&batch).Error)
 	token, err := db.CreateDiggerJobToken(f.org.ID)
@@ -229,7 +242,7 @@ func newPRUnlockFixture(t *testing.T) *prUnlockFixture {
 		Owner: &github.User{Login: github.String("owner")}, CloneURL: github.String("https://fixture.invalid/repo.git"), DefaultBranch: github.String("main")}
 	f.pull = github.PullRequest{ID: github.Int64(42), Number: github.Int(unlockFixturePR), State: github.String("closed"),
 		Merged: github.Bool(true), ClosedAt: &ts, MergeCommitSHA: github.String(strings.Repeat("b", 40)),
-		Head: &github.PullRequestBranch{Ref: github.String("gone"), SHA: github.String(head), Repo: repo},
+		Head: &github.PullRequestBranch{Ref: github.String(unlockFixtureBranch), SHA: github.String(head), Repo: repo},
 		Base: &github.PullRequestBranch{Ref: github.String("main"), Repo: repo},
 	}
 	client := &http.Client{Transport: commandOriginTransport(f.transport)}
@@ -257,11 +270,11 @@ func (f *prUnlockFixture) transport(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		body = string(encoded)
-	case strings.HasSuffix(path, "/branches/gone"):
+	case strings.HasSuffix(path, "/branches/"+unlockFixtureBranch):
 		if !f.hasBranch {
 			status = http.StatusNotFound
 		} else {
-			body = fmt.Sprintf(`{"name":"gone","commit":{"sha":%q}}`, f.pull.GetHead().GetSHA())
+			body = fmt.Sprintf(`{"name":%q,"commit":{"sha":%q}}`, unlockFixtureBranch, f.pull.GetHead().GetSHA())
 		}
 	case strings.HasSuffix(path, "/contents/digger.yml"):
 		if r.URL.Query().Get("ref") != f.pull.GetHead().GetSHA() {
@@ -281,7 +294,9 @@ func (f *prUnlockFixture) transport(r *http.Request) (*http.Response, error) {
 			status = http.StatusServiceUnavailable
 		} else {
 			runID := strings.TrimPrefix(path[strings.LastIndex(path, "/"):], "/")
-			body = fmt.Sprintf(`{"id":%s,"run_attempt":%d,"status":%q,"conclusion":"success","event":"workflow_dispatch","path":".github/workflows/digger_workflow.yml","head_sha":%q,"repository":{"id":71,"full_name":"owner/repo"}}`, runID, f.runAttempt, f.runStatus, f.pull.GetHead().GetSHA())
+			// The branch moved before dispatch, so the run reports a newer commit (#93).
+			moved := strings.Repeat("c", 40)
+			body = fmt.Sprintf(`{"id":%s,"run_attempt":%d,"status":%q,"conclusion":"success","event":"workflow_dispatch","path":%q,"head_sha":%q,"head_branch":%q,"repository":{"id":71,"full_name":"owner/repo"}}`, runID, f.runAttempt, f.runStatus, f.runPath, moved, f.runBranch)
 		}
 	case strings.HasSuffix(path, "/issues/2/comments"), strings.HasSuffix(path, "/issues/comments/9000"):
 		var comment struct{ Body string }
@@ -335,6 +350,18 @@ func (f *prUnlockFixture) deliverBeforeWorker(t *testing.T, event, command strin
 func (f *prUnlockFixture) setStatus(t *testing.T, status scheduler.DiggerJobStatus) {
 	t.Helper()
 	require.NoError(t, f.db.GormDB.Model(&f.job).Update("status", status).Error)
+}
+
+// bindProtectedRun records a protected sandbox dispatch whose receipt named
+// runID. gorm can't write these columns, and the check constraint needs all
+// four together.
+func (f *prUnlockFixture) bindProtectedRun(t *testing.T, runID int64) {
+	t.Helper()
+	require.NoError(t, f.db.GormDB.Exec(`UPDATE digger_jobs SET protected_workflow_commit = ?, protected_workflow_blob = ?,
+		protected_workflow_spec_digest = ?, protected_workflow_run_id = ? WHERE id = ?`,
+		strings.Repeat("d", 40), strings.Repeat("e", 40), strings.Repeat("f", 64), runID, f.job.ID).Error)
+	f.runBranch = config.SandboxWorkflowBranch
+	f.runPath = ".github/workflows/" + config.SandboxWorkflowFile
 }
 
 func (f *prUnlockFixture) lockIDs(t *testing.T) []uint {

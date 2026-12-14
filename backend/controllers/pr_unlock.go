@@ -190,7 +190,7 @@ func releaseStoppedPRLocks(ctx context.Context, db *models.Database, gh *githubc
 	seen := make(map[int64]models.PRUnlockRun, len(snapshot.Runs))
 	for _, job := range snapshot.Runs {
 		if prior, exists := seen[job.WorkflowRunID]; exists {
-			if prior.BatchID != job.BatchID || prior.HeadSHA != job.HeadSHA || prior.WorkflowAttempt != job.WorkflowAttempt || prior.WorkflowPath != job.WorkflowPath {
+			if prior.BatchID != job.BatchID || prior.HeadBranch != job.HeadBranch || prior.WorkflowAttempt != job.WorkflowAttempt || prior.WorkflowPath != job.WorkflowPath {
 				return 0, models.ErrPRUnlockWorkUnverified
 			}
 			continue
@@ -198,7 +198,7 @@ func releaseStoppedPRLocks(ctx context.Context, db *models.Database, gh *githubc
 		run, err := readPRUnlockWorkflowRun(proofCtx, gh, job.WorkflowRunID)
 		if err != nil || run.GetID() != job.WorkflowRunID || int64(run.GetRunAttempt()) != job.WorkflowAttempt ||
 			run.GetRepository().GetID() != repoID || !strings.EqualFold(run.GetRepository().GetFullName(), scope.Repo) ||
-			run.GetHeadSHA() != job.HeadSHA || run.Path != job.WorkflowPath || run.GetEvent() != "workflow_dispatch" ||
+			run.GetHeadBranch() != job.HeadBranch || run.Path != job.WorkflowPath || run.GetEvent() != "workflow_dispatch" ||
 			run.GetStatus() != "completed" || run.GetConclusion() == "" {
 			return 0, fmt.Errorf("%w: workflow %d", models.ErrPRUnlockWorkUnverified, job.WorkflowRunID)
 		}
