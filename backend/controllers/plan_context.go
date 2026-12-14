@@ -12,6 +12,7 @@ import (
 
 	"github.com/diggerhq/digger/backend/middleware"
 	"github.com/diggerhq/digger/backend/models"
+	"github.com/diggerhq/digger/libs/digger_config"
 	"github.com/diggerhq/digger/libs/locking"
 	"github.com/gin-gonic/gin"
 )
@@ -64,8 +65,9 @@ type planContextResponse struct {
 		Projects []planContextProject `json:"projects"`
 	} `json:"plan_scope"`
 	Locking struct {
-		Enabled bool   `json:"enabled"`
-		Backend string `json:"backend"`
+		Enabled bool                    `json:"enabled"`
+		Scope   digger_config.LockScope `json:"scope"`
+		Backend string                  `json:"backend"`
 	} `json:"pr_locking"`
 	Locks struct {
 		Complete  bool                     `json:"complete"`
@@ -166,6 +168,7 @@ func (d DiggerController) readPlanContext(ctx context.Context, revision string, 
 	response.PlanScope.Complete = true
 	response.PlanScope.Meaning = "project_lock_candidates"
 	response.Locking.Enabled = scope.LockingEnabled
+	response.Locking.Scope = scope.LockScope
 	response.Locking.Backend = "backend_db"
 	response.Locks.Complete = true
 	response.Locks.Resources = locks

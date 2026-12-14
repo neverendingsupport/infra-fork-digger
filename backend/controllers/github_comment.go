@@ -504,7 +504,7 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 
 	// perform unlocking in backend
 	if *diggerCommand == scheduler.DiggerCommandPlan {
-		err = performCommentPlanLocksOn(ctx, workDB, payload, orgId, appId, ghService, *commitSha, config.PrLocks, impactedProjectsForComment, jobs)
+		err = performCommentPlanLocksOn(ctx, workDB, payload, orgId, appId, ghService, *commitSha, config, impactedProjectsForComment, jobs)
 		if errors.Is(err, errCommentPlanFenced) {
 			slog.Info("digger.plan.redelivery_fenced", "commentId", userCommentId, "issueNumber", issueNumber)
 			return nil

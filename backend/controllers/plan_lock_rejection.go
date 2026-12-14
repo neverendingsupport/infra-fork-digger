@@ -21,11 +21,11 @@ var errCommentPlanFenced = errors.New("source comment permanently rejected befor
 
 // performCommentPlanLocks commits admission before job checks or dispatch.
 // Only this comment entry point can publish a receipt for a lock conflict.
-func performCommentPlanLocks(ctx context.Context, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, prLocks bool, projects []digger_config.Project, jobs []scheduler.Job) error {
-	return performCommentPlanLocksOn(ctx, models.DB, event, orgID, appID, gh, head, prLocks, projects, jobs)
+func performCommentPlanLocks(ctx context.Context, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, config *digger_config.DiggerConfig, projects []digger_config.Project, jobs []scheduler.Job) error {
+	return performCommentPlanLocksOn(ctx, models.DB, event, orgID, appID, gh, head, config, projects, jobs)
 }
 
-func performCommentPlanLocksOn(ctx context.Context, db *models.Database, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, prLocks bool, projects []digger_config.Project, jobs []scheduler.Job) error {
+func performCommentPlanLocksOn(ctx context.Context, db *models.Database, event *github.IssueCommentEvent, orgID uint, appID int64, gh *ghci.GithubService, head string, config *digger_config.DiggerConfig, projects []digger_config.Project, jobs []scheduler.Job) error {
 	source, err := githubCommandSource(event)
 	if err != nil {
 		return err
@@ -39,7 +39,7 @@ func performCommentPlanLocksOn(ctx context.Context, db *models.Database, event *
 	}
 	ctx, cancel := context.WithTimeout(ctx, backendlocking.RepositoryLockTimeout)
 	defer cancel()
-	if !prLocks {
+	if !config.PrLocks {
 		return admit(&models.Database{GormDB: db.GormDB.WithContext(ctx)})
 	}
 	pr := event.Issue.GetNumber()
@@ -50,7 +50,7 @@ func performCommentPlanLocksOn(ctx context.Context, db *models.Database, event *
 			return err
 		}
 		holder := &planLockHolder{GithubService: gh, ctx: ctx}
-		lockErr := backendlocking.PerformProjectLocks(tx, orgID, holder, repo, pr, projects, scheduler.DiggerCommandPlan)
+		lockErr := backendlocking.PerformProjectLocks(tx, config, orgID, holder, repo, pr, projects, scheduler.DiggerCommandPlan)
 		if lockErr == nil {
 			return admit(tx)
 		}

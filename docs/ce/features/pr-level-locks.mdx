@@ -8,7 +8,7 @@ When you run with the OpenTaco backend/orchestrator, PR locks are stored in the 
 
 ## How locks are taken
 
-A plan, apply or `digger lock` locks every project the PR impacts. A comment with `-p`, `-d` or `--layer` locks only the projects it selects. With the OpenTaco backend, it takes them all or none: Digger checks every project first, and if another open PR holds any of them, it takes none, and its comment names the first locked project and the PR holding it.
+A plan, apply or `digger lock` locks every project the PR impacts. A comment with `-p`, `-d` or `--layer` locks only the projects it selects, unless you [lock the whole repository](#lock-the-whole-repository). With the OpenTaco backend, it takes them all or none: Digger checks every project first, and if another open PR holds any of them, it takes none, and its comment names the first locked project and the PR holding it.
 
 Within a repository, only one PR takes locks at a time, so two PRs that plan at the same moment can't both get the same project. If another PR is still taking its locks after a minute, the request fails with a message to try again.
 
@@ -21,6 +21,24 @@ Lock release revokes the affected jobs' CLI credentials so GitHub reruns cannot 
 A converted-to-draft event follows the configured draft workflow and keeps locks for active jobs. Backendless and other CI integrations use their existing lock handling.
 
 In backendless mode, each project's job takes its own lock as it runs, so two PRs can still each hold part of what the other needs. Run `digger unlock` on one of them to clear it.
+
+## Lock the whole repository
+
+Some repositories require a PR to be up to date with its base branch before it applies. There, every apply makes every other open PR's plan obsolete, so only one PR can usefully plan or apply at a time. Project locks still let two PRs that change different projects plan side by side, and one of those plans gets thrown away.
+
+To lock the whole repository instead, add `lock_scope` to your digger.yml. It has no effect when `pr_locks` is `false`.
+
+```yaml
+lock_scope: repository
+```
+
+A PR that impacts any project then locks every project in the configuration, all or none. It uses the same per-project locks, so the "locked by another PR" comment and the release on close or merge work as before. Digger checks the PR's own projects first, so when another PR holds the repository, the comment names a project this PR changes. A PR that impacts no projects takes no locks, but a PR that already holds them keeps them after a push that no longer impacts anything. Close it or post a bare `digger unlock` to release them.
+
+`-p`, `-d` and `--layer` still choose what a command plans or applies, but the PR still locks every project. A bare `digger unlock` releases all of the PR's locks. On GitHub, `digger unlock` with `-p`, `-d` or `--layer` releases only the selected projects, so other PRs stay blocked until this PR releases the rest or closes. On GitLab and Bitbucket, any `digger unlock` releases all of them.
+
+Digger reads `lock_scope` from each PR's own digger.yml, so the setting applies to a PR once its branch includes it. Locks that open PRs already hold stay where they are. Until they're released, a PR using repository scope can't plan, because it needs every project. A PR that already holds some of them can still plan, and takes the rest if they're free. In that mixed state, the comment can name a project the PR doesn't change.
+
+Digger generates Terragrunt projects only for the directories a PR changes, so `lock_scope: repository` can't be combined with generated Terragrunt projects, and config loading fails if you try. Backendless mode ignores `lock_scope`.
 
 ## Disabling PR-level locks
 

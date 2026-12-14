@@ -24,6 +24,7 @@ type DiggerConfig struct {
 	DisableDiggerApplyStatusCheck bool
 	RespectLayers                 bool
 	PrLocks                       bool
+	LockScope                     LockScope
 	Projects                      []Project
 	AutoMerge                     bool
 	AutoMergeStrategy             AutomergeStrategy

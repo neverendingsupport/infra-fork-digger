@@ -16,6 +16,7 @@ type DiggerConfigYaml struct {
 	DisableDiggerApplyComment     *bool                        `yaml:"disable_digger_apply_comment"`
 	DisableDiggerApplyStatusCheck *bool                        `yaml:"disable_digger_apply_status_check,omitempty"`
 	PrLocks                       *bool                        `yaml:"pr_locks"`
+	LockScope                     *string                      `yaml:"lock_scope"`
 	Projects                      []*ProjectYaml               `yaml:"projects"`
 	AutoMerge                     *bool                        `yaml:"auto_merge"`
 	AutoMergeStrategy             *string                      `yaml:"auto_merge_strategy"`

@@ -313,6 +313,18 @@ func ConvertDiggerYamlToConfig(diggerYaml *DiggerConfigYaml) (*DiggerConfig, gra
 		diggerConfig.PrLocks = true
 	}
 
+	if diggerYaml.LockScope != nil {
+		if err := ValidateLockScope(*diggerYaml.LockScope); err != nil {
+			return nil, nil, err
+		}
+		diggerConfig.LockScope = LockScope(*diggerYaml.LockScope)
+	} else {
+		diggerConfig.LockScope = LockScopeProject
+	}
+	if err := validateLockScopeProjects(diggerConfig.LockScope, diggerYaml.GenerateProjectsConfig); err != nil {
+		return nil, nil, err
+	}
+
 	if diggerYaml.Telemetry != nil {
 		diggerConfig.Telemetry = *diggerYaml.Telemetry
 	} else {

@@ -37,6 +37,7 @@
   },
   "pr_locking": {
     "enabled": true,
+    "scope": "project",
     "backend": "backend_db"
   },
   "locks": {

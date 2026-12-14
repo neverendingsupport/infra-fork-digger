@@ -28,6 +28,7 @@ You can also name your Digger configuration file differently, and specify its na
 traverse_to_nested_projects: true
 auto_merge: false
 pr_locks: true
+lock_scope: project
 allow_draft_prs: false
 apply_after_merge: false
 comment_render_mode: basic
@@ -173,6 +174,10 @@ workflows:
 
 <ParamField path="pr_locks" type="boolean" default="true">
   Enable PR-level locking to prevent concurrent operations on the same project. See [PR-level locks](/ce/features/pr-level-locks).
+</ParamField>
+
+<ParamField path="lock_scope" type="string" default="project">
+  What a PR locks when `pr_locks` is on. `project` locks the projects the PR impacts. `repository` locks every project in the configuration once the PR impacts any of them, so only one PR at a time holds project locks. Any other value fails config loading, and so does `repository` with generated Terragrunt projects. Backendless mode ignores it. See [Lock the whole repository](/ce/features/pr-level-locks#lock-the-whole-repository).
 </ParamField>
 
 <ParamField path="delete_prior_comments" type="boolean" default="false">

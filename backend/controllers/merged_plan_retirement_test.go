@@ -238,7 +238,7 @@ func testMergedPlanRetirementAuthenticatedAPI(t *testing.T, originalBody string)
 	event.Comment.CreatedAt = &created
 	event.Comment.UpdatedAt = &created
 	for _, lockEnabled := range []bool{true, false} {
-		err = performCommentPlanLocks(t.Context(), &event, org.ID, 17, &ghci.GithubService{}, r.MergedHeadSHA, lockEnabled, []digger_config.Project{{Name: "dev"}}, []scheduler.Job{{ProjectName: "dev"}})
+		err = performCommentPlanLocks(t.Context(), &event, org.ID, 17, &ghci.GithubService{}, r.MergedHeadSHA, &digger_config.DiggerConfig{PrLocks: lockEnabled}, []digger_config.Project{{Name: "dev"}}, []scheduler.Job{{ProjectName: "dev"}})
 		require.ErrorIs(t, err, errCommentPlanFenced)
 	}
 	var count int64

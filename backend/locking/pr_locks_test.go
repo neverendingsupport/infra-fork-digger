@@ -67,6 +67,48 @@ func TestPerformPRLockingActionPostgresRace(t *testing.T) {
 	}
 }
 
+// With repository scope, PRs that change different projects still can't
+// both hold locks, and the second PR's conflict names a project it changes.
+func TestPerformPRLockingActionRepositoryScopePostgres(t *testing.T) {
+	url := os.Getenv("DIGGER_TEST_POSTGRES_URL")
+	if url == "" {
+		t.Skip("DIGGER_TEST_POSTGRES_URL not set")
+	}
+	gdb, err := gorm.Open(postgres.Open(url), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
+	require.NoError(t, err)
+	require.NoError(t, gdb.AutoMigrate(&models.Organisation{}, &models.DiggerLock{}))
+	prev := models.DB
+	models.DB = &models.Database{GormDB: gdb}
+	t.Cleanup(func() { models.DB = prev })
+	org, err := models.DB.CreateOrganisation("lock-scope", "test", uuid.NewString(), nil)
+	require.NoError(t, err)
+
+	a, b, c := digger_config.Project{Name: "a"}, digger_config.Project{Name: "b"}, digger_config.Project{Name: "c"}
+	config := &digger_config.DiggerConfig{PrLocks: true, LockScope: digger_config.LockScopeRepository, Projects: []digger_config.Project{a, b, c}}
+	repo := "o/scope-" + uuid.NewString()
+	holders := func() []*int {
+		var out []*int
+		for _, p := range []string{"a", "b", "c"} {
+			holder, err := BackendDBLock{OrgId: org.ID, DB: models.DB}.GetLock(repo + "#" + p)
+			require.NoError(t, err)
+			out = append(out, holder)
+		}
+		return out
+	}
+	one := 1
+
+	require.NoError(t, PerformPRLockingAction(config, org.ID, ci.MockPullRequestManager{}, repo, 1, []digger_config.Project{a}, scheduler.DiggerCommandPlan))
+	assert.Equal(t, []*int{&one, &one, &one}, holders())
+
+	err = PerformPRLockingAction(config, org.ID, ci.MockPullRequestManager{}, repo, 2, []digger_config.Project{b}, scheduler.DiggerCommandPlan)
+	var conflict locking.ProjectLockConflict
+	require.ErrorAs(t, err, &conflict)
+	assert.Equal(t, locking.ProjectLockConflict{Project: "b", Namespace: repo, Holder: 1}, conflict)
+
+	require.NoError(t, PerformPRLockingAction(config, org.ID, ci.MockPullRequestManager{}, repo, 1, []digger_config.Project{a}, scheduler.DiggerCommandUnlock))
+	assert.Equal(t, []*int{nil, nil, nil}, holders())
+}
+
 func TestPerformPRLockingActionChecksAdmissionAfterPostgresWait(t *testing.T) {
 	url := os.Getenv("DIGGER_TEST_POSTGRES_URL")
 	if url == "" {
