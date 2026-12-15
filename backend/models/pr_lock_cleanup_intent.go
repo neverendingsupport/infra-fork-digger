@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/diggerhq/digger/libs/scheduler"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -83,6 +84,36 @@ func (db *Database) RecordPRLockCleanup(ctx context.Context, intent PRLockCleanu
 // fence. Only an authorized fenced worker may bind it to physical rows.
 func (db *Database) StagePRLockCleanup(ctx context.Context, intent PRLockCleanup) error {
 	return db.GormDB.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(&intent).Error
+}
+
+// StagePRClose records a close and, in the same transaction, retires every
+// job from the PR's earlier batches that hasn't been dispatched. A closed PR's
+// locks go with the close, so none of its waiting jobs may start. Batches the
+// close itself creates, such as an apply after merge, don't exist yet.
+func (db *Database) StagePRClose(ctx context.Context, intent PRLockCleanup) error {
+	if intent.ClosedAt == nil {
+		return errors.New("a PR close needs its close time")
+	}
+	return db.GormDB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&intent).Error; err != nil {
+			return err
+		}
+		// A replayed close of a reopened PR leaves the newer batches alone.
+		return retireWaitingJobsOfPR(tx, intent.InstallationID, intent.Repo, intent.Number, *intent.ClosedAt)
+	})
+}
+
+func retireWaitingJobsOfPR(tx *gorm.DB, installationID int64, repo string, number int, before time.Time) error {
+	now := time.Now().UTC()
+	return tx.Exec(`UPDATE digger_jobs
+		SET dependency_retired_at = ?, status = ?, status_updated_at = ?, updated_at = ?, callback_revision = callback_revision + 1
+		WHERE deleted_at IS NULL AND dependency_retired_at IS NULL AND status IN (?, ?)
+		AND workflow_dispatch_started_at IS NULL AND COALESCE(workflow_run_id, 0) = 0 AND COALESCE(workflow_run_attempt, 0) = 0
+		AND (workflow_run_url IS NULL OR workflow_run_url IN ('', '#'))
+		AND batch_id IN (SELECT id FROM digger_batches
+			WHERE github_installation_id = ? AND repo_full_name = ? AND pr_number = ? AND created_at < ?)`,
+		now, scheduler.DiggerJobFailed, now, now, scheduler.DiggerJobCreated, scheduler.DiggerJobQueuedForRun,
+		installationID, repo, number, before).Error
 }
 
 func (db *Database) GetPRLockCleanup(ctx context.Context, key string) (*PRLockCleanup, error) {

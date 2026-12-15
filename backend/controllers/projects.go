@@ -736,7 +736,7 @@ func (d DiggerController) SetJobStatusForProject(c *gin.Context) {
 		if errors.Is(err, models.ErrDiggerJobCallbackForbidden) {
 			code = http.StatusForbidden
 		}
-		if errors.Is(err, models.ErrDiggerJobRetired) || errors.Is(err, models.ErrDiggerJobTransitionConflict) {
+		if errors.Is(err, models.ErrDiggerJobRetired) || errors.Is(err, models.ErrDiggerJobTransitionConflict) || errors.Is(err, models.ErrDiggerJobPRClosed) {
 			code = http.StatusConflict
 		}
 		slog.Warn("digger.job.callback_rejected", "job_id", logJobID, "reason", err)

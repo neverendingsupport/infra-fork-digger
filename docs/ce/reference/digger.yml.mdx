@@ -319,7 +319,7 @@ Define individual projects using the `projects` array.
 </ParamField>
 
 <ParamField path="depends_on" type="array" default="[]">
-  List of project names that must complete before this project. Does not force terraform run, but affects the order of commands for projects modified in the current PR.
+  List of project names that must complete before this project. Does not force terraform run, but affects the order of commands for projects modified in the current PR. On GitHub, if the PR closes or merges before this project's prerequisites finish, Digger doesn't start it. Reopen the PR and run the command again to plan or apply it. See [PR-level locks](/ce/features/pr-level-locks).
 </ParamField>
 
 <AccordionGroup>

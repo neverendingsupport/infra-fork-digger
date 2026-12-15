@@ -307,5 +307,8 @@ func (j *DiggerJob) DependencySkipReason() string {
 	if j.DependencyRetiredAt == nil {
 		return ""
 	}
+	if j.DependencyFailureJobID == "" {
+		return "PR closed before it was dispatched"
+	}
 	return fmt.Sprintf("prerequisite `%s` failed; never dispatched", j.DependencyFailureJobID)
 }

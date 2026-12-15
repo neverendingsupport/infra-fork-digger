@@ -181,8 +181,10 @@ func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapsho
 	var neverDispatched []string
 	for _, job := range snapshot.jobs {
 		withJobs[job.BatchID] = struct{}{}
+		// A retired job that never dispatched can't be running, whether a
+		// failed prerequisite or the PR's close retired it.
 		if job.Status == scheduler.DiggerJobFailed && job.DependencyRetirementOperationID == nil &&
-			job.DependencyRetiredAt != nil && job.DependencyFailureJobID != "" && job.DispatchProtocolVersion == 1 &&
+			job.DependencyRetiredAt != nil && job.DispatchProtocolVersion == 1 &&
 			!jobHasExecutionEvidence(DiggerJob{WorkflowDispatchStartedAt: job.WorkflowDispatchStartedAt,
 				WorkflowRunID: job.WorkflowRunID, WorkflowRunAttempt: job.WorkflowRunAttempt, WorkflowRunUrl: job.WorkflowRunUrl}) {
 			neverDispatched = append(neverDispatched, job.DiggerJobID)

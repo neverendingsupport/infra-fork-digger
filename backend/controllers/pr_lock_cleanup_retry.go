@@ -82,7 +82,7 @@ func stageSignedPRClose(ctx context.Context, event *github.PullRequestEvent, app
 		return err
 	}
 	intent.DefaultBranch = repo.GetDefaultBranch()
-	return db.StagePRLockCleanup(recordCtx, intent)
+	return db.StagePRClose(recordCtx, intent)
 }
 
 func applyRecordedPRUnlock(ctx context.Context, db *models.Database, gh *githubci.GithubService, intent *models.PRLockCleanup, pull *github.PullRequest, now time.Time) (int64, error) {
