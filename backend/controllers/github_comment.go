@@ -179,25 +179,28 @@ func handleIssueCommentEvent(ctx context.Context, gh utils.GithubClientProvider,
 			slog.Info("Ignoring command for a closed PR", "repo", repoFullName, "pr", issueNumber, "command", *diggerCommand)
 			return nil
 		}
-		deleted, err := prHeadBranchDeleted(ctx, ghService, live)
+		// A closed PR's unlock reads only the head commit's policy, so it
+		// works without the branch and can't resolve -d or --layer.
+		flags, err := generic.ParseDiggerUnlockFlags(commentBody)
 		if err != nil {
 			return reportPRUnlock(&commentReporterManager, 0, err)
 		}
-		if deleted {
-			flags, err := generic.ParseDiggerUnlockFlags(commentBody)
-			if err != nil || len(flags.Directories) > 0 || flags.Layer >= 0 {
-				return reportPRUnlock(&commentReporterManager, 0, errors.New("deleted-branch unlock requires a bare command or exact project selectors"))
-			}
-			if len(flags.Projects) > 0 {
-				scope.Projects = flags.Projects
-			}
-			policy, err := readDeletedBranchPolicy(ctx, ghService, live)
-			if err != nil {
-				return reportPRUnlock(&commentReporterManager, 0, err)
-			}
-			count, err := authorizedCommentPRUnlock(ctx, ghService, scope, repoID, live, payload, policy)
-			return reportPRUnlock(&commentReporterManager, count, err)
+		if len(flags.Directories) > 0 || flags.Layer >= 0 {
+			return reportPRUnlock(&commentReporterManager, 0, errors.New("on a closed PR, use a bare `digger unlock` or `-p` with project names"))
 		}
+		if len(flags.Projects) > 0 {
+			scope.Projects = flags.Projects
+		}
+		policy, err := readPRUnlockPolicy(ctx, ghService, live.GetHead().GetSHA())
+		if errors.Is(err, errPRPolicyInvalid) {
+			// Bots need a trusted App ID from the policy. People need only write access.
+			policy, err = &digger_config.DiggerConfig{}, nil
+		}
+		if err != nil {
+			return reportPRUnlock(&commentReporterManager, 0, err)
+		}
+		count, err := authorizedCommentPRUnlock(ctx, ghService, scope, repoID, live, payload, policy)
+		return reportPRUnlock(&commentReporterManager, count, err)
 	}
 
 	diggerYmlStr, ghService, config, projectsGraph, prSourceBranch, commitSha, changedFiles, err := getDiggerConfigForPR(gh, orgId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, issueNumber, live)

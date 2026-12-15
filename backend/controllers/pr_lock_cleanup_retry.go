@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"strings"
 	"time"
 
+	backendlocking "github.com/diggerhq/digger/backend/locking"
 	"github.com/diggerhq/digger/backend/models"
 	"github.com/diggerhq/digger/backend/utils"
 	githubci "github.com/diggerhq/digger/libs/ci/github"
@@ -99,7 +99,18 @@ func applyRecordedPRUnlock(ctx context.Context, db *models.Database, gh *githubc
 	if err != nil {
 		return 0, err
 	}
-	count, releaseErr := releaseStoppedPRLocks(ctx, db, gh, scope, intent.RepositoryID, pull)
+	var count int64
+	var releaseErr error
+	if pull.GetState() == "closed" {
+		// Digger learns about a run only from the run's own reports, so a run
+		// cancelled before its first report never looks finished. A closed PR
+		// doesn't wait for its runs, and the scheduler starts none of them.
+		releaseCtx, cancel := context.WithTimeout(ctx, backendlocking.RepositoryLockTimeout)
+		defer cancel()
+		count, releaseErr = db.DeletePRLocks(releaseCtx, backendlocking.RepositoryLockTimeout, scope)
+	} else {
+		count, releaseErr = releaseOpenPRLocks(ctx, db, gh, scope, intent.RepositoryID, pull)
+	}
 	if releaseErr == nil {
 		return count, db.FinishPRLockCleanup(ctx, intent.Key, now)
 	}
@@ -133,6 +144,18 @@ func authorizedCommentPRUnlock(ctx context.Context, gh *githubci.GithubService, 
 	}
 	if err := authorizePRUnlock(ctx, gh, event, current, policy); err != nil {
 		return 0, err
+	}
+	if current.GetState() == "closed" {
+		// The close webhook may be late or lost. Record the close first, so
+		// the PR's waiting jobs can't start once its locks are gone.
+		closure, err := newPRLockCleanup(scope, repositoryID, current, 0)
+		if err != nil {
+			return 0, err
+		}
+		closure.DefaultBranch = event.GetRepo().GetDefaultBranch()
+		if err := db.StagePRClose(ctx, closure); err != nil {
+			return 0, err
+		}
 	}
 	return finishOrRetryPRUnlock(ctx, db, gh, scope, repositoryID, current, commentID)
 }
@@ -236,21 +259,12 @@ func (d DiggerController) retryPRLockCleanup(ctx context.Context, candidate mode
 	if intent.LockIDs == nil {
 		// The HTTP path staged identity only. A process can restart before
 		// the original handler ever acquired the PR fence or read policy.
-		if os.Getenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS") != "1" {
-			head, err := readPRHeadBranch(ctx, gh, pull)
-			if err != nil {
-				return deferPRLockCleanup(ctx, db, intent, now, err)
-			}
-			if head == "" {
-				head = pull.GetHead().GetSHA()
-			}
-			policy, err := readPRUnlockPolicy(ctx, gh, head)
-			if err != nil {
-				return deferPRLockCleanup(ctx, db, intent, now, err)
-			}
-			if !permitsDeletedBranchClose(policy, pull.GetMerged() && pull.GetBase().GetRef() == intent.DefaultBranch) {
-				return db.FinishPRLockCleanup(ctx, intent.Key, now)
-			}
+		unlockOnly, err := closeIsUnlockOnly(ctx, gh, pull, intent.DefaultBranch)
+		if err != nil {
+			return deferPRLockCleanup(ctx, db, intent, now, err)
+		}
+		if !unlockOnly {
+			return db.FinishPRLockCleanup(ctx, intent.Key, now)
 		}
 		intent, err = db.RecordPRLockCleanup(ctx, *intent, scope)
 		if err != nil {

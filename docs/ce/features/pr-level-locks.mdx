@@ -12,19 +12,30 @@ A plan, apply or `digger lock` locks every project the PR impacts. A comment wit
 
 Within a repository, only one PR takes locks at a time, so two PRs that plan at the same moment can't both get the same project. If another PR is still taking its locks after a minute, the request fails with a message to try again.
 
-On GitHub, a close or merge can release the PR's locks after its provider jobs have stopped. If GitHub already deleted the branch, Digger reads the workflow policy from the PR's recorded head. Digger records a signed close before acknowledging it. When the close authorizes an unlock, the backend records the existing lock rows and retries after the final workflow stops, even across a restart. A competing PR sees the existing holder until cleanup succeeds.
+On GitHub, Digger releases a PR's locks as soon as the PR closes or merges. It reads the close commands from the digger.yml at the PR's head commit, so it doesn't need the branch, a checkout or the list of projects the PR impacts. When every workflow's close command is just `digger unlock`, which is the default, Digger releases the locks right away. It reads `on_commit_to_default` for a merge into the default branch and `on_pull_request_closed` for any other close. If the close commands do more, such as `digger apply` on merge, Digger checks out the branch and runs them. If it can't, because the branch is gone or the head commit has no valid digger.yml, nothing else will use the locks, so Digger releases them.
 
-On GitHub, once Digger records a PR's close, none of the PR's earlier jobs start. This applies even when `pr_locks` is `false`:
+Digger doesn't wait for the PR's Actions runs to finish first. It learns about a run only from the run's own status reports, so a run cancelled before its first report would never look finished. Closing a PR doesn't cancel runs that already started. They can finish and report their results, so cancel them in GitHub if you don't want them to.
+
+Once Digger records a PR's close, none of the PR's earlier jobs start. This applies even when `pr_locks` is `false`:
 
 - A job still waiting for its `depends_on` prerequisites or for a free concurrency slot never dispatches. Digger records it as "PR closed before it was dispatched", but its check run and PR comment keep their last state.
 - A runner that reports its start after the close, including a GitHub re-run of an older job, gets a 409, and the workflow fails before Terraform runs.
-- A job that reported its start before the close can finish and report its result.
 
 Jobs from a batch created after the close aren't affected, such as an apply that the merge itself starts. To run a job the close stopped, reopen the PR and post the command again.
 
-For a manual retry, post `digger unlock` on the original PR after its jobs stop. Use `digger unlock -p example` to release one project. The author needs repository write access or an App identity allowed by the Digger configuration. Digger reports how many locks it released. It keeps the locks if a job is still executable, GitHub cannot verify the current workflow attempt, or an older job lacks attributable run and token records. The project lock stays with the original PR while that evidence is missing.
+Digger records each signed close before acknowledging it. If the release fails, the backend retries it, even across a restart.
 
-Lock release revokes the affected jobs' CLI credentials so GitHub reruns cannot resume them. Drain all older GitHub webhook and job callback handlers before upgrading or rolling back this behavior. Their handlers share the same database, and older releases can still take a closed PR's lock based on the GitHub state. Once a job credential is revoked, a later rollback still refuses that credential.
+To release locks by hand, post `digger unlock` on the PR. Use `digger unlock -p example` to release one project. On a closed PR, `-d` and `--layer` aren't available, because Digger doesn't check out the branch. The author needs repository write access or an App identity allowed by the Digger configuration. Digger reports how many locks it released.
+
+On a closed PR, the release is immediate. On an open PR, Digger keeps the locks while any of these is true:
+
+- One of the PR's jobs could still run.
+- GitHub can't confirm that a job's current workflow attempt has finished.
+- An older job lacks the run and token records Digger needs to check it.
+
+If a cancelled run keeps an open PR's locks, close the PR to release them.
+
+Releasing an open PR's locks also revokes its jobs' CLI credentials, so GitHub re-runs can't resume them. A closed PR's release leaves the credentials alone, so a run that's still finishing can report its result.
 
 A converted-to-draft event follows the configured draft workflow and keeps locks for active jobs. Backendless and other CI integrations use their existing lock handling.
 

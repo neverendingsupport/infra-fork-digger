@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,7 +21,6 @@ import (
 	"github.com/google/go-github/v61/github"
 )
 
-var deletedBranchUnlock = regexp.MustCompile(`(?i)^\s*digger[ \t]+unlock(?:[ \t]+-p[ \t]+([a-z0-9_.-]+))?\s*$`)
 var prWorkCommit = regexp.MustCompile(`^[a-f0-9]{40}$`)
 
 func acquirePRWork(ctx context.Context, orgID uint, repo string, number int) (*models.Database, func(), error) {
@@ -86,44 +86,58 @@ func readPRHeadBranch(ctx context.Context, gh *githubci.GithubService, pull *git
 	return sha, nil
 }
 
-func readDeletedBranchPolicy(ctx context.Context, gh *githubci.GithubService, pull *github.PullRequest) (*digger_config.DiggerConfig, error) {
-	return readPRUnlockPolicy(ctx, gh, pull.GetHead().GetSHA())
-}
+// errPRPolicyInvalid means the commit has no single valid digger.yml, so a
+// checkout of it couldn't load one either.
+var errPRPolicyInvalid = errors.New("the PR's Digger policy is missing or invalid")
 
 func readPRUnlockPolicy(ctx context.Context, gh *githubci.GithubService, commit string) (*digger_config.DiggerConfig, error) {
+	// Read the same file as the checkout's config loader.
+	names := []string{"digger.yml", "digger.yaml"}
+	if custom := os.Getenv("DIGGER_FILENAME"); custom != "" {
+		names = []string{custom}
+	}
 	var definition string
-	for _, name := range []string{"digger.yml", "digger.yaml"} {
+	for _, name := range names {
 		file, _, response, err := gh.Client.Repositories.GetContents(ctx, gh.Owner, gh.RepoName, name,
 			&github.RepositoryContentGetOptions{Ref: commit})
 		if response != nil && response.StatusCode == 404 {
 			continue
 		}
-		if err != nil || definition != "" || file.GetType() != "file" {
-			return nil, errors.New("could not determine the PR's Digger policy")
+		if err != nil {
+			return nil, fmt.Errorf("could not read the PR's Digger policy: %w", err)
+		}
+		if definition != "" {
+			return nil, fmt.Errorf("%w: both digger.yml and digger.yaml exist", errPRPolicyInvalid)
+		}
+		if file.GetType() != "file" {
+			return nil, fmt.Errorf("%s is a %s, not a file", name, file.GetType())
 		}
 		definition, err = file.GetContent()
 		if err != nil || definition == "" {
-			return nil, errors.New("could not read the PR's Digger policy")
+			return nil, fmt.Errorf("could not read %s through the contents API", name)
 		}
 	}
 	if definition == "" {
-		return nil, errors.New("the PR's Digger policy is unavailable")
+		return nil, fmt.Errorf("%w: no Digger config at the head commit", errPRPolicyInvalid)
 	}
 	policy, err := digger_config.LoadDiggerConfigYamlFromString(definition)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errPRPolicyInvalid, err)
 	}
 	// Checkout-free release evaluates the workflow policy only. Projects
 	// generated from the tree are unnecessary and may refer to deleted paths.
 	config, _, err := digger_config.ConvertDiggerYamlToConfig(&digger_config.DiggerConfigYaml{
 		PrLocks: policy.PrLocks, TrustedAppIDs: policy.TrustedAppIDs, Workflows: policy.Workflows,
 	})
-	return config, err
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errPRPolicyInvalid, err)
+	}
+	return config, nil
 }
 
 // The immutable policy must unambiguously authorize an unlock-only close. A
 // mixed workflow is left to its ordinary intact-branch behavior.
-func permitsDeletedBranchClose(config *digger_config.DiggerConfig, merged bool) bool {
+func permitsUnlockOnlyClose(config *digger_config.DiggerConfig, merged bool) bool {
 	if !config.PrLocks || len(config.Workflows) == 0 {
 		return false
 	}
@@ -142,19 +156,23 @@ func permitsDeletedBranchClose(config *digger_config.DiggerConfig, merged bool) 
 	return true
 }
 
-func releaseDeletedBranchClose(ctx context.Context, db *models.Database, gh *githubci.GithubService, scope models.PRUnlockScope, repoID int64, live *github.PullRequest, defaultBranch string, lifecycleOnly bool, reporter *utils.CommentReporterManager) error {
-	if !lifecycleOnly {
-		policy, err := readDeletedBranchPolicy(ctx, gh, live)
-		if err != nil {
-			return reportPRUnlock(reporter, 0, err)
-		}
-		if !permitsDeletedBranchClose(policy, live.GetMerged() && live.GetBase().GetRef() == defaultBranch) {
-			slog.Info("Deleted-branch close did not authorize project unlock", "repo", scope.Repo, "pr", scope.Number)
-			return nil
-		}
+// closeIsUnlockOnly reports whether a close only releases the PR's locks, so
+// it needs no checkout of the branch and no list of impacted projects. It
+// reads the policy at the PR's recorded head. Without a usable digger.yml
+// there, no close command can run, so the close only releases the locks.
+func closeIsUnlockOnly(ctx context.Context, gh *githubci.GithubService, pull *github.PullRequest, defaultBranch string) (bool, error) {
+	if os.Getenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS") == "1" {
+		return true, nil
 	}
-	count, err := finishOrRetryPRUnlock(ctx, db, gh, scope, repoID, live, 0)
-	return reportPRUnlock(reporter, count, err)
+	policy, err := readPRUnlockPolicy(ctx, gh, pull.GetHead().GetSHA())
+	if errors.Is(err, errPRPolicyInvalid) {
+		slog.Warn("Releasing a closed PR's locks without a usable Digger policy", "pr", pull.GetNumber(), "error", err)
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return permitsUnlockOnlyClose(policy, pull.GetMerged() && pull.GetBase().GetRef() == defaultBranch), nil
 }
 
 func authorizePRUnlock(ctx context.Context, gh *githubci.GithubService, event *github.IssueCommentEvent, pull *github.PullRequest, config *digger_config.DiggerConfig) error {
@@ -180,7 +198,9 @@ func authorizePRUnlock(ctx context.Context, gh *githubci.GithubService, event *g
 	return nil
 }
 
-func releaseStoppedPRLocks(ctx context.Context, db *models.Database, gh *githubci.GithubService, scope models.PRUnlockScope, repoID int64, pull *github.PullRequest) (int64, error) {
+// releaseOpenPRLocks releases an open PR's locks once every run it recorded
+// has stopped, and revokes those runs' job credentials.
+func releaseOpenPRLocks(ctx context.Context, db *models.Database, gh *githubci.GithubService, scope models.PRUnlockScope, repoID int64, pull *github.PullRequest) (int64, error) {
 	proofCtx, cancel := context.WithTimeout(ctx, backendlocking.RepositoryLockTimeout)
 	defer cancel()
 	snapshot, err := db.ReadPRUnlock(proofCtx, scope)
@@ -205,8 +225,8 @@ func releaseStoppedPRLocks(ctx context.Context, db *models.Database, gh *githubc
 		seen[job.WorkflowRunID] = job
 	}
 	current, err := readPRWorkState(proofCtx, gh, scope.Repo, repoID, scope.Number)
-	if err != nil || (pull.GetState() == "closed" && !samePRClosure(pull, current)) ||
-		(pull.GetState() == "open" && (current.GetState() != "open" || pull.GetHead().GetSHA() != current.GetHead().GetSHA() || (pull.GetDraft() && !current.GetDraft()))) {
+	if err != nil || pull.GetState() != "open" || current.GetState() != "open" ||
+		pull.GetHead().GetSHA() != current.GetHead().GetSHA() || (pull.GetDraft() && !current.GetDraft()) {
 		return 0, models.ErrPRUnlockChanged
 	}
 	return db.CommitPRUnlock(proofCtx, backendlocking.RepositoryLockTimeout, scope, snapshot)
@@ -230,22 +250,44 @@ func readPRUnlockWorkflowRun(ctx context.Context, gh *githubci.GithubService, ru
 	return &run, err
 }
 
-func reportPRUnlock(manager *utils.CommentReporterManager, count int64, err error) error {
+// reportPRClose reports a close's release. A close that released nothing
+// stays quiet. A failed close is retried by the backend.
+func reportPRClose(manager *utils.CommentReporterManager, count int64, err error) error {
 	if errors.Is(err, errPRUnlockAlreadyDone) {
 		return nil
 	}
 	if err != nil {
+		slog.Info("Digger PR close release failed", "error", err)
+		manager.UpdateComment(":x: Digger couldn't release this PR's project locks yet. It will retry, or comment `digger unlock` to try now.")
+		return err
+	}
+	if count > 0 {
+		manager.UpdateComment(fmt.Sprintf(":white_check_mark: Digger released %d project lock(s) owned by this PR.", count))
+	}
+	return nil
+}
+
+func reportPRUnlock(manager *utils.CommentReporterManager, count int64, err error) error {
+	if errors.Is(err, errPRUnlockAlreadyDone) {
+		return nil
+	}
+	if errors.Is(err, models.ErrPRUnlockWorkUnverified) {
 		slog.Info("Digger PR lock cleanup refused", "error", err)
 		manager.UpdateComment(":x: Digger kept this PR's project locks because safe cleanup could not be verified. Retry `digger unlock` after its provider jobs have stopped.")
+		return err
+	}
+	if err != nil {
+		slog.Info("Digger PR unlock failed", "error", err)
+		manager.UpdateComment(fmt.Sprintf(":x: `digger unlock` couldn't release this PR's project locks: %v", err))
 		return err
 	}
 	manager.UpdateComment(fmt.Sprintf(":white_check_mark: `digger unlock` released %d project lock(s) owned by this PR.", count))
 	return nil
 }
 
-// githubExplicitLockRelease keeps another PR's lock until the GitHub backend
-// verifies stopped work through its own close or authorized unlock. Other CI
-// services retain their existing locking behavior.
+// githubExplicitLockRelease keeps another PR's lock until that PR's own close
+// or an authorized unlock releases it. Other CI services retain their existing
+// locking behavior.
 type githubExplicitLockRelease struct{ ci.PullRequestService }
 
 func (githubExplicitLockRelease) IsClosed(int) (bool, error) { return false, nil }

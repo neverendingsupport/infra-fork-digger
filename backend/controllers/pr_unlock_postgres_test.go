@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -21,7 +22,6 @@ import (
 	"github.com/diggerhq/digger/backend/utils"
 	"github.com/diggerhq/digger/libs/ci"
 	"github.com/diggerhq/digger/libs/digger_config"
-	"github.com/diggerhq/digger/libs/locking"
 	"github.com/diggerhq/digger/libs/scheduler"
 	"github.com/gin-gonic/gin"
 	"github.com/google/go-github/v61/github"
@@ -35,118 +35,174 @@ const unlockFixtureRepo = "owner/repo"
 const unlockFixtureInstall = 23
 const unlockFixturePR = 2
 
+// A closed PR's locks are released without a checkout and without waiting for
+// its runs. A comment on a closed PR reads the same head-commit policy.
 func TestOwnedPRUnlockPostgres(t *testing.T) {
-	for _, name := range []string{
-		"merged_close", "unmerged_close", "manual", "selected_project",
-		"live_work", "queued_child", "unreadable_work", "active_rerun",
-		"other_owner_replaces_lock", "unauthorized_manual", "shared_token",
-		"delayed_plan_recreated_branch", "delayed_check_action", "delayed_close_reopened", "opt_out", "comment_only", "merged_nondefault", "retired_child", "closed_pr_child",
+	applyOnMerge := "workflows:\n  default:\n    workflow_configuration:\n      on_commit_to_default: [digger apply]\n"
+	for _, tc := range []struct {
+		name    string
+		event   string
+		command string
+		setup   func(*prUnlockFixture)
+		keep    []int // indexes of fixture.owned that stay locked
+		report  string
+	}{
+		{name: "merged_close", report: "Digger released 2 project lock"},
+		{name: "unmerged_close", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) {
+			f.pull.Merged, f.pull.MergeCommitSHA = github.Bool(false), nil
+		}},
+		{name: "intact_branch", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) { f.hasBranch = true }},
+		{name: "active_run", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) {
+			f.setStatus(scheduler.DiggerJobStarted)
+			f.runStatus = "in_progress"
+		}},
+		{name: "invalid_policy", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) { f.config = "projects: [" }},
+		{name: "apply_on_merge_branch_gone", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) { f.config += applyOnMerge }},
+		{name: "apply_on_merge_into_release", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) {
+			f.pull.Base.Ref = github.String("release")
+			f.config += applyOnMerge
+		}},
+		{name: "comment_only_mode", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) {
+			f.t.Setenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS", "1")
+		}},
+		{name: "no_owned_locks", setup: func(f *prUnlockFixture) {
+			require.NoError(f.t, f.db.DeleteAllLocksAcquiredByPR(unlockFixturePR, unlockFixtureRepo, f.org.ID))
+		}},
+		{name: "other_owner_replaces_lock", keep: []int{0}, report: "Digger released 1 project lock", setup: func(f *prUnlockFixture) {
+			f.onPull = func() {
+				require.NoError(f.t, f.db.GormDB.Model(&models.DiggerLock{}).Where("id = ?", f.owned[0]).Update("lock_id", 4).Error)
+			}
+		}},
+		{name: "stale_close_after_reopen", keep: []int{0, 1}, setup: func(f *prUnlockFixture) {
+			f.currentOverride = func(p github.PullRequest) github.PullRequest {
+				p.State, p.Merged = github.String("open"), github.Bool(false)
+				return p
+			}
+		}},
+		{name: "custom_config_file", report: "Digger released 2 project lock", setup: func(f *prUnlockFixture) {
+			// With the branch intact, reading the wrong file would fall back to the checkout and keep the locks.
+			f.t.Setenv("DIGGER_FILENAME", "ops/digger.yml")
+			f.configName, f.hasBranch = "ops/digger.yml", true
+		}},
+		{name: "comment", event: "issue_comment", report: "`digger unlock` released 2 project lock"},
+		{name: "comment_intact_branch", event: "issue_comment", report: "`digger unlock` released 2 project lock", setup: func(f *prUnlockFixture) { f.hasBranch = true }},
+		{name: "comment_project", event: "issue_comment", command: "digger unlock -p alpha", keep: []int{1}, report: "`digger unlock` released 1 project lock"},
+		{name: "comment_directory", event: "issue_comment", command: "digger unlock -d alpha", keep: []int{0, 1}, report: "use a bare `digger unlock`"},
+		{name: "comment_without_write", event: "issue_comment", keep: []int{0, 1}, report: "requires repository write access", setup: func(f *prUnlockFixture) { f.permission = "read" }},
+		{name: "plan_comment", event: "issue_comment", command: "digger plan", keep: []int{0, 1}, setup: func(f *prUnlockFixture) { f.hasBranch = true }},
+		{name: "check_action", event: "check_run", keep: []int{0, 1}, setup: func(f *prUnlockFixture) { f.hasBranch = true }},
 	} {
-		t.Run(name, func(t *testing.T) {
-			fixture := newPRUnlockFixture(t)
-			event := "pull_request"
-			command := "digger unlock"
-			switch name {
-			case "unmerged_close":
-				fixture.pull.Merged = github.Bool(false)
-				fixture.pull.MergeCommitSHA = nil
-			case "manual":
-				event = "issue_comment"
-			case "selected_project":
-				event = "issue_comment"
-				command = "digger unlock -p alpha"
-			case "live_work":
-				fixture.setStatus(t, scheduler.DiggerJobStarted)
-			case "queued_child":
-				fixture.setStatus(t, scheduler.DiggerJobQueuedForRun)
-			case "unreadable_work":
-				fixture.runError = true
-			case "active_rerun":
-				fixture.runStatus = "in_progress"
-				fixture.runAttempt = 2
-			case "other_owner_replaces_lock":
-				fixture.onRun = func() {
-					require.NoError(t, fixture.db.GormDB.Model(&models.DiggerLock{}).
-						Where("id = ?", fixture.owned[0]).Update("lock_id", 4).Error)
-				}
-			case "unauthorized_manual":
-				event = "issue_comment"
-				fixture.permission = "read"
-			case "shared_token":
-				clone := fixture.job
-				clone.ID = 0
-				clone.DiggerJobID = uuid.NewString()
-				require.NoError(t, fixture.db.GormDB.Create(&clone).Error)
-			case "delayed_plan_recreated_branch":
-				event = "issue_comment"
-				command = "digger plan"
-				fixture.hasBranch = true
-			case "delayed_check_action":
-				event = "check_run"
-				fixture.hasBranch = true
-			case "delayed_close_reopened":
-				fixture.currentOverride = func(p github.PullRequest) github.PullRequest {
-					p.State = github.String("open")
-					p.Merged = github.Bool(false)
-					return p
-				}
-			case "opt_out":
-				fixture.config += "workflows:\n  default:\n    workflow_configuration:\n      on_commit_to_default: [digger apply]\n"
-			case "comment_only":
-				t.Setenv("DIGGER_IGNORE_PULL_REQUEST_EVENTS", "1")
-			case "merged_nondefault":
-				fixture.pull.Base.Ref = github.String("release")
-				fixture.config += "workflows:\n  default:\n    workflow_configuration:\n      on_commit_to_default: [digger apply]\n"
-			case "retired_child":
-				t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
-				fixture.setStatus(t, scheduler.DiggerJobFailed)
-				token, err := fixture.db.CreateDiggerJobToken(fixture.org.ID)
-				require.NoError(t, err)
-				batchID := uuid.MustParse(*fixture.job.BatchID)
-				child, err := fixture.db.CreateDiggerJob(batchID, serializedJobSpecWithToken(t, token.Value),
-					"digger_workflow.yml", nil, nil, "lazy", "beta")
-				require.NoError(t, err)
-				err = fixture.db.CreateDiggerJobParentLink(fixture.job.DiggerJobID, child.DiggerJobID)
-				require.NoError(t, err)
-				result, err := fixture.db.ReconcileFailedDependencies(batchID)
-				require.NoError(t, err)
-				require.Equal(t, []string{child.DiggerJobID}, result.RetiredJobs)
-			case "closed_pr_child":
-				// Recording the close retires a child that was still waiting.
-				t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
-				token, err := fixture.db.CreateDiggerJobToken(fixture.org.ID)
-				require.NoError(t, err)
-				_, err = fixture.db.CreateDiggerJob(uuid.MustParse(*fixture.job.BatchID), serializedJobSpecWithToken(t, token.Value),
-					"digger_workflow.yml", nil, nil, "lazy", "beta")
-				require.NoError(t, err)
-				fixture.pull.ClosedAt = &github.Timestamp{Time: time.Now().UTC().Add(time.Minute)}
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPRUnlockFixture(t)
+			event, command := cmp.Or(tc.event, "pull_request"), cmp.Or(tc.command, "digger unlock")
+			if tc.setup != nil {
+				tc.setup(f)
 			}
-			fixture.deliver(t, event, command)
-			locks := fixture.lockIDs(t)
-			switch name {
-			case "merged_close", "unmerged_close", "manual", "comment_only", "merged_nondefault", "retired_child", "closed_pr_child":
-				require.Equal(t, fixture.controls, locks)
-				require.True(t, slices.ContainsFunc(fixture.reports, func(s string) bool { return strings.Contains(s, "released 2 project lock") }))
-				fixture.deliver(t, event, command)
-				require.Equal(t, fixture.controls, fixture.lockIDs(t))
-				require.False(t, fixture.tokenLive(t))
-			case "selected_project":
-				require.Equal(t, append(fixture.owned[1:], fixture.controls...), locks)
-				require.False(t, fixture.tokenLive(t))
-			default:
-				require.Equal(t, append(fixture.owned, fixture.controls...), locks)
-				require.True(t, fixture.tokenLive(t))
+			want := slices.Clone(f.controls)
+			for _, i := range tc.keep {
+				want = append(want, f.owned[i])
 			}
-			require.Zero(t, fixture.dispatches)
-			require.Zero(t, fixture.checkCreates)
+			slices.Sort(want)
+			f.deliver(t, event, command)
+			require.Equal(t, want, f.lockIDs(t))
+			if tc.report == "" {
+				require.Empty(t, f.reports)
+			} else {
+				require.True(t, slices.ContainsFunc(f.reports, func(s string) bool { return strings.Contains(s, tc.report) }), f.reports)
+			}
+			f.deliver(t, event, command)
+			require.Equal(t, want, f.lockIDs(t), "a redelivery changes nothing")
+			require.Zero(t, f.workflowReads)
+			require.True(t, f.tokenLive(t), "a closed PR's release leaves job credentials alone")
+			require.Zero(t, f.dispatches)
+			require.Zero(t, f.checkCreates)
 			var count int64
-			require.NoError(t, fixture.db.GormDB.Model(&models.DiggerBatch{}).Count(&count).Error)
+			require.NoError(t, f.db.GormDB.Model(&models.DiggerBatch{}).Count(&count).Error)
 			require.EqualValues(t, 1, count)
 		})
 	}
 }
 
+// A close whose policy can't be read yet keeps its locks, and the backend
+// releases them once it can read the policy.
+func TestOwnedPRUnlockPostgresRetriesUnreadablePolicy(t *testing.T) {
+	f := newPRUnlockFixture(t)
+	f.hasBranch = true
+	f.policyStatus = http.StatusServiceUnavailable
+	f.deliver(t, "pull_request", "")
+	require.Equal(t, slices.Concat(f.owned, f.controls), f.lockIDs(t))
+
+	f.policyStatus = 0
+	replacement := DiggerController{GithubClientProvider: f.controller.GithubClientProvider, CiBackendProvider: f.controller.CiBackendProvider}
+	replacement.retryDuePRLockCleanups(t.Context(), time.Now().UTC().Add(time.Minute))
+	require.Equal(t, f.controls, f.lockIDs(t))
+	require.Zero(t, f.workflowReads)
+}
+
+// An open PR's unlock still waits until every run it recorded has stopped.
+func TestOpenPRUnlockPostgresWaitsForStoppedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*prUnlockFixture)
+		err   error
+	}{
+		{name: "stopped"},
+		{name: "retired_child", setup: func(f *prUnlockFixture) {
+			f.t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
+			f.setStatus(scheduler.DiggerJobFailed)
+			token, err := f.db.CreateDiggerJobToken(f.org.ID)
+			require.NoError(f.t, err)
+			batchID := uuid.MustParse(*f.job.BatchID)
+			child, err := f.db.CreateDiggerJob(batchID, serializedJobSpecWithToken(f.t, token.Value),
+				"digger_workflow.yml", nil, nil, "lazy", "beta")
+			require.NoError(f.t, err)
+			require.NoError(f.t, f.db.CreateDiggerJobParentLink(f.job.DiggerJobID, child.DiggerJobID))
+			result, err := f.db.ReconcileFailedDependencies(batchID)
+			require.NoError(f.t, err)
+			require.Equal(f.t, []string{child.DiggerJobID}, result.RetiredJobs)
+		}},
+		{name: "live_work", err: models.ErrPRUnlockWorkUnverified, setup: func(f *prUnlockFixture) { f.setStatus(scheduler.DiggerJobStarted) }},
+		{name: "queued_child", err: models.ErrPRUnlockWorkUnverified, setup: func(f *prUnlockFixture) { f.setStatus(scheduler.DiggerJobQueuedForRun) }},
+		{name: "unreadable_work", err: models.ErrPRUnlockWorkUnverified, setup: func(f *prUnlockFixture) { f.runError = true }},
+		{name: "active_rerun", err: models.ErrPRUnlockWorkUnverified, setup: func(f *prUnlockFixture) {
+			f.runStatus, f.runAttempt = "in_progress", 2
+		}},
+		{name: "other_owner_replaces_lock", err: models.ErrPRUnlockChanged, setup: func(f *prUnlockFixture) {
+			f.onRun = func() {
+				require.NoError(f.t, f.db.GormDB.Model(&models.DiggerLock{}).Where("id = ?", f.owned[0]).Update("lock_id", 4).Error)
+			}
+		}},
+		{name: "shared_token", err: models.ErrPRUnlockWorkUnverified, setup: func(f *prUnlockFixture) {
+			clone := f.job
+			clone.ID = 0
+			clone.DiggerJobID = uuid.NewString()
+			require.NoError(f.t, f.db.GormDB.Create(&clone).Error)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPRUnlockFixture(t)
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			count, err := f.unlockOpen(t)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+				require.True(t, f.tokenLive(t))
+				require.Equal(t, slices.Concat(f.owned, f.controls), f.lockIDs(t))
+				return
+			}
+			require.NoError(t, err)
+			require.EqualValues(t, 2, count)
+			require.Equal(t, f.controls, f.lockIDs(t))
+			require.False(t, f.tokenLive(t))
+			// A callback authenticated before the release can't start the job afterwards.
+			require.Equal(t, http.StatusForbidden, f.startCallback(t))
+		})
+	}
+}
+
 type prUnlockFixture struct {
+	t               *testing.T
 	db              *models.Database
 	repo            models.Repo
 	org             models.Organisation
@@ -160,6 +216,8 @@ type prUnlockFixture struct {
 	permission      string
 	reports         []string
 	runError        bool
+	configName      string
+	policyStatus    int
 	runStatus       string
 	runAttempt      int
 	workflowReads   int
@@ -183,8 +241,8 @@ func newPRUnlockFixture(t *testing.T) *prUnlockFixture {
 	models.DB = db
 	t.Cleanup(func() { models.DB = old })
 	f := &prUnlockFixture{
-		db: db, config: "pr_locks: true\nprojects:\n- name: alpha\n  dir: alpha\n- name: beta\n  dir: beta\n",
-		permission: "write", runStatus: "completed", runAttempt: 1,
+		t: t, db: db, config: "pr_locks: true\nprojects:\n- name: alpha\n  dir: alpha\n- name: beta\n  dir: beta\n",
+		permission: "write", runStatus: "completed", runAttempt: 1, configName: "digger.yml",
 	}
 	f.org = models.Organisation{Name: "unlock-org", ExternalId: "unlock-org", ExternalSource: "test"}
 	require.NoError(t, db.GormDB.Create(&f.org).Error)
@@ -272,12 +330,14 @@ func (f *prUnlockFixture) transport(r *http.Request) (*http.Response, error) {
 		} else {
 			body = fmt.Sprintf(`{"name":"gone","commit":{"sha":%q}}`, f.pull.GetHead().GetSHA())
 		}
-	case strings.HasSuffix(path, "/contents/digger.yml"):
+	case strings.HasSuffix(path, "/contents/"+f.configName) && f.policyStatus != 0:
+		status = f.policyStatus
+	case strings.HasSuffix(path, "/contents/"+f.configName):
 		if r.URL.Query().Get("ref") != f.pull.GetHead().GetSHA() {
 			return nil, fmt.Errorf("read policy outside the closed head")
 		}
 		body = fmt.Sprintf(`{"type":"file","encoding":"base64","content":%q}`, base64.StdEncoding.EncodeToString([]byte(f.config)))
-	case strings.HasSuffix(path, "/contents/digger.yaml"):
+	case strings.Contains(path, "/contents/"):
 		status = http.StatusNotFound
 	case strings.HasSuffix(path, "/collaborators/operator/permission"):
 		body = fmt.Sprintf(`{"permission":%q}`, f.permission)
@@ -341,9 +401,26 @@ func (f *prUnlockFixture) deliverBeforeWorker(t *testing.T, event, command strin
 	require.Equal(t, http.StatusAccepted, w.Code)
 }
 
-func (f *prUnlockFixture) setStatus(t *testing.T, status scheduler.DiggerJobStatus) {
+func (f *prUnlockFixture) setStatus(status scheduler.DiggerJobStatus) {
+	f.t.Helper()
+	require.NoError(f.t, f.db.GormDB.Model(&f.job).Update("status", status).Error)
+}
+
+// startCallback reports a new attempt with the job's token, as middleware
+// would after authenticating it, and returns the HTTP status.
+func (f *prUnlockFixture) startCallback(t *testing.T) int {
 	t.Helper()
-	require.NoError(t, f.db.GormDB.Model(&f.job).Update("status", status).Error)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/repos/owner-repo/projects/alpha/jobs/"+f.job.DiggerJobID+"/set-status",
+		strings.NewReader(`{"status":"started","timestamp":"2026-12-09T07:22:00Z","workflow_run_id":123,"workflow_run_attempt":2,"workflow_url":"https://github.com/owner/repo/actions/runs/123"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Params = gin.Params{{Key: "jobId", Value: f.job.DiggerJobID}}
+	c.Set(middleware.ORGANISATION_ID_KEY, f.org.ID)
+	c.Set(middleware.ACCESS_LEVEL_KEY, models.CliJobAccessType)
+	c.Set(middleware.JOB_TOKEN_KEY, f.token)
+	f.controller.SetJobStatusForProject(c)
+	return w.Code
 }
 
 func (f *prUnlockFixture) lockIDs(t *testing.T) []uint {
@@ -358,6 +435,17 @@ func (f *prUnlockFixture) tokenLive(t *testing.T) bool {
 	token, err := f.db.GetJobToken(f.token)
 	require.NoError(t, err)
 	return token != nil
+}
+
+// unlockOpen runs an authorized `digger unlock` comment's release on an open PR.
+func (f *prUnlockFixture) unlockOpen(t *testing.T) (int64, error) {
+	t.Helper()
+	f.pull.State, f.pull.Merged, f.pull.ClosedAt, f.pull.MergeCommitSHA = github.String("open"), github.Bool(false), nil, nil
+	gh, _, err := utils.GetGithubService(f.controller.GithubClientProvider, unlockFixtureInstall, unlockFixtureRepo, "owner", "repo")
+	require.NoError(t, err)
+	scope := models.PRUnlockScope{OrganisationID: f.org.ID, InstallationID: unlockFixtureInstall, Repo: unlockFixtureRepo, Number: unlockFixturePR}
+	pull := f.pull
+	return finishOrRetryPRUnlock(t.Context(), f.db, gh, scope, f.pull.Base.Repo.GetID(), &pull, 99)
 }
 
 type failingUnlockCI struct{ calls *int }
@@ -377,55 +465,16 @@ func (f *prUnlockFixture) observe(t *testing.T, project string) models.PlanConte
 	return locks[0]
 }
 
-func TestOwnedPRUnlockPostgresRetryAndReplacement(t *testing.T) {
+// After a close releases a project and another PR takes it, a redelivered
+// close leaves the new holder alone.
+func TestOwnedPRUnlockPostgresRedeliveredCloseKeepsReplacement(t *testing.T) {
 	f := newPRUnlockFixture(t)
 	held := f.observe(t, "beta")
-	require.Equal(t, "held", held.State)
-	require.Equal(t, []models.PlanContextLockOwner{{RowID: f.owned[1], PRNumber: unlockFixturePR}}, held.Owners)
-	// The runner has already sent its final callback but its provider run
-	// is still stopping, as observed on the production #3606 close.
-	f.runStatus = "in_progress"
 	f.deliver(t, "pull_request", "")
-	require.Equal(t, held, f.observe(t, "beta"))
-
-	// Even a competing plan cannot take a project merely because the owner
-	// has closed. Use the same native GitHub lock adapter as the PR handler.
-	lockForPR := func() error {
-		return backendlocking.PerformPRLockingActionOn(f.db, &digger_config.DiggerConfig{PrLocks: true},
-			f.org.ID, githubExplicitLockRelease{ci.PullRequestService(nil)}, unlockFixtureRepo, 4,
-			[]digger_config.Project{{Name: "beta"}}, scheduler.DiggerCommandPlan, nil)
-	}
-	var conflict locking.ProjectLockConflict
-	require.ErrorAs(t, lockForPR(), &conflict)
-	require.Equal(t, unlockFixturePR, conflict.Holder)
-
-	f.runStatus = "completed"
-	// A new controller with no memory of the signed delivery loads the
-	// due closure from PostgreSQL. No manual comment is sent.
-	replacementController := DiggerController{GithubClientProvider: f.controller.GithubClientProvider, CiBackendProvider: f.controller.CiBackendProvider}
-	replacementController.retryDuePRLockCleanups(t.Context(), time.Now().UTC().Add(time.Minute))
-	cleared := f.observe(t, "beta")
-	require.Equal(t, "unlocked", cleared.State)
-
-	// Simulate middleware authenticating before cleanup acquired the job lock.
-	// The registered callback cannot start the now-revoked job after cleanup.
-	gin.SetMode(gin.TestMode)
-	w := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(w)
-	c.Request = httptest.NewRequest(http.MethodPost, "/repos/owner-repo/projects/alpha/jobs/"+f.job.DiggerJobID+"/set-status",
-		strings.NewReader(`{"status":"started","timestamp":"2026-12-09T07:22:00Z","workflow_run_id":123,"workflow_run_attempt":2,"workflow_url":"https://github.com/owner/repo/actions/runs/123"}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-	c.Params = gin.Params{{Key: "jobId", Value: f.job.DiggerJobID}}
-	c.Set(middleware.ORGANISATION_ID_KEY, f.org.ID)
-	c.Set(middleware.ACCESS_LEVEL_KEY, models.CliJobAccessType)
-	c.Set(middleware.JOB_TOKEN_KEY, f.token)
-	f.controller.SetJobStatusForProject(c)
-	require.Equal(t, http.StatusForbidden, w.Code, w.Body.String())
-	var untouched models.DiggerJob
-	require.NoError(t, f.db.GormDB.First(&untouched, f.job.ID).Error)
-	require.Equal(t, scheduler.DiggerJobSucceeded, untouched.Status)
-
-	require.NoError(t, lockForPR())
+	require.Equal(t, "unlocked", f.observe(t, "beta").State)
+	require.NoError(t, backendlocking.PerformPRLockingActionOn(f.db, &digger_config.DiggerConfig{PrLocks: true},
+		f.org.ID, githubExplicitLockRelease{ci.PullRequestService(nil)}, unlockFixtureRepo, 4,
+		[]digger_config.Project{{Name: "beta"}}, scheduler.DiggerCommandPlan, nil))
 	replacement := f.observe(t, "beta")
 	require.Equal(t, "held", replacement.State)
 	require.Len(t, replacement.Owners, 1)
@@ -433,12 +482,9 @@ func TestOwnedPRUnlockPostgresRetryAndReplacement(t *testing.T) {
 	require.NotEqual(t, held.Owners[0].RowID, replacement.Owners[0].RowID)
 	f.deliver(t, "pull_request", "")
 	require.Equal(t, replacement, f.observe(t, "beta"))
-	readbacks, err := json.Marshal([]models.PlanContextLock{held, cleared, replacement})
-	require.NoError(t, err)
-	t.Logf("plan-context readbacks %s", readbacks)
 }
 
-func TestOwnedPRUnlockPostgresFortyFourJobs(t *testing.T) {
+func TestOpenPRUnlockPostgresFortyFourJobs(t *testing.T) {
 	f := newPRUnlockFixture(t)
 	var template models.DiggerBatch
 	require.NoError(t, f.db.GormDB.First(&template, "id = ?", f.job.BatchID).Error)
@@ -476,10 +522,12 @@ func TestOwnedPRUnlockPostgresFortyFourJobs(t *testing.T) {
 			globalScans++
 		}
 	}))
-	f.deliver(t, "pull_request", "")
+	count, err := f.unlockOpen(t)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, count)
 	require.Equal(t, f.controls, f.lockIDs(t))
 	require.Equal(t, 44, f.workflowReads)
-	require.Equal(t, 2, f.pullReads)
+	require.Equal(t, 1, f.pullReads)
 	require.Equal(t, 1, globalScans)
 	require.LessOrEqual(t, observed["job_tokens"], 4)
 	var liveTokens int64
@@ -525,11 +573,10 @@ func TestOwnedPRUnlockPostgresRestartsAfterAcknowledgment(t *testing.T) {
 			require.NotNil(t, queued.CompletedAt)
 			if reopen {
 				require.Equal(t, append(f.owned, f.controls...), f.lockIDs(t))
-				require.True(t, f.tokenLive(t))
 			} else {
 				require.Equal(t, f.controls, f.lockIDs(t))
-				require.False(t, f.tokenLive(t))
 			}
+			require.True(t, f.tokenLive(t))
 			require.Zero(t, f.dispatches)
 			require.Zero(t, f.checkCreates)
 		})
@@ -551,4 +598,42 @@ func TestOwnedPRUnlockPostgresNoOwnedRowsNeedsNoProvider(t *testing.T) {
 	require.Equal(t, f.controls, f.lockIDs(t))
 	require.Zero(t, f.pullReads)
 	require.Zero(t, f.workflowReads)
+}
+
+// A close releases the locks and retires a job that was still waiting, so the
+// job can't start once the PR no longer holds its locks.
+func TestOwnedPRUnlockPostgresCloseRetiresWaitingJob(t *testing.T) {
+	f := newPRUnlockFixture(t)
+	t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
+	token, err := f.db.CreateDiggerJobToken(f.org.ID)
+	require.NoError(t, err)
+	child, err := f.db.CreateDiggerJob(uuid.MustParse(*f.job.BatchID), serializedJobSpecWithToken(t, token.Value),
+		"digger_workflow.yml", nil, nil, "lazy", "beta")
+	require.NoError(t, err)
+	require.NoError(t, f.db.CreateDiggerJobParentLink(f.job.DiggerJobID, child.DiggerJobID))
+	f.pull.ClosedAt = &github.Timestamp{Time: time.Now().UTC().Add(time.Minute)}
+	f.deliver(t, "pull_request", "")
+	require.Equal(t, f.controls, f.lockIDs(t))
+	saved, err := f.db.GetDiggerJob(child.DiggerJobID)
+	require.NoError(t, err)
+	require.NotNil(t, saved.DependencyRetiredAt)
+	require.Equal(t, "PR closed before it was dispatched", saved.DependencySkipReason())
+}
+
+// An unlock comment on a closed PR records the close itself, in case the close
+// webhook is late or lost, so the PR's waiting jobs can't start without locks.
+func TestOwnedPRUnlockPostgresCommentRecordsClose(t *testing.T) {
+	f := newPRUnlockFixture(t)
+	t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
+	token, err := f.db.CreateDiggerJobToken(f.org.ID)
+	require.NoError(t, err)
+	child, err := f.db.CreateDiggerJob(uuid.MustParse(*f.job.BatchID), serializedJobSpecWithToken(t, token.Value),
+		"digger_workflow.yml", nil, nil, "lazy", "beta")
+	require.NoError(t, err)
+	f.pull.ClosedAt = &github.Timestamp{Time: time.Now().UTC().Add(time.Minute)}
+	f.deliver(t, "issue_comment", "digger unlock")
+	require.Equal(t, f.controls, f.lockIDs(t))
+	saved, err := f.db.GetDiggerJob(child.DiggerJobID)
+	require.NoError(t, err)
+	require.NotNil(t, saved.DependencyRetiredAt)
 }
