@@ -5,23 +5,23 @@ promotion:
 images:
   default:
     repository: ghcr.io/neverendingsupport/infra-fork-digger/digger-backend-ee
-    tag: v0.1.7.32-nes.18
-    digest: sha256:d0c1446900c3ffb4a83ec2bfd841866abca5f49a252a7d68a24b19a09b218f93
+    tag: v0.1.7.32-nes.19
+    digest: sha256:1a420fde1ca011338550e9f94486a1c9ba6081568cd08640e3b59e5ebbfc057d
     source:
       repository: neverendingsupport/infra-fork-digger
-      revision: 35bbe04ee32205ced7b96e42b60dafe8a648e638
+      revision: 0ec314bcf6a1b6081ea18bb1104676e1a52f46d7
     published:
-      at: '2026-12-14T19:04:44.985Z'
+      at: '2026-12-15T04:41:09.940Z'
       by: dannysauer
-      run: https://github.com/neverendingsupport/infra-fork-digger/actions/runs/49367462915
+      run: https://github.com/neverendingsupport/infra-fork-digger/actions/runs/49464529607
   chart:
     repository: ghcr.io/neverendingsupport/charts/digger-backend
     tag: 0.1.12-nes.6
     digest: sha256:6b52ec050a08e8baaecb7ff19487e4ab6b1d7647e9d0659b2d4f878a4144d4e5
     source:
       repository: neverendingsupport/infra-fork-digger
-      revision: 35bbe04ee32205ced7b96e42b60dafe8a648e638
+      revision: 0ec314bcf6a1b6081ea18bb1104676e1a52f46d7
     published:
-      at: '2026-12-14T19:04:44.985Z'
+      at: '2026-12-15T04:41:09.940Z'
       by: dannysauer
-      run: https://github.com/neverendingsupport/infra-fork-digger/actions/runs/49367462915
+      run: https://github.com/neverendingsupport/infra-fork-digger/actions/runs/49464529607
