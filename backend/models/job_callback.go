@@ -12,6 +12,7 @@ import (
 
 var ErrDiggerJobTransitionConflict = errors.New("stale, conflicting or unattributed job callback")
 var ErrDiggerJobCallbackForbidden = errors.New("job callback outside organisation repository scope")
+var ErrDiggerJobPRClosed = errors.New("job can't start after its PR closed")
 
 // AcceptDiggerJobCallback validates the current attempt and persists its status
 // under the same batch/job lock order as dependency retirement. No handler save
@@ -77,6 +78,21 @@ func (db *Database) acceptDiggerJobCallback(reported *DiggerJob, orgID uint, tok
 		}
 		if !callbackAdvancesJob(saved, *reported, qualified > 0) {
 			return ErrDiggerJobTransitionConflict
+		}
+		// A closed PR no longer holds its locks. A run that started earlier can
+		// finish, but a dispatch that raced the close or a GitHub re-run can't.
+		replay := saved.Status == scheduler.DiggerJobStarted && saved.WorkflowRunID != 0 &&
+			reported.WorkflowRunID == saved.WorkflowRunID && reported.WorkflowRunAttempt == saved.WorkflowRunAttempt
+		if reported.Status == scheduler.DiggerJobStarted && batch.VCS == DiggerVCSGithub && batch.PrNumber > 0 && !replay {
+			var closes int64
+			err := tx.Model(&PRLockCleanup{}).Where("installation_id = ? AND repo = ? AND number = ? AND closed_at > ?",
+				batch.GithubInstallationId, batch.RepoFullName, batch.PrNumber, batch.CreatedAt).Count(&closes).Error
+			if err != nil {
+				return err
+			}
+			if closes > 0 {
+				return ErrDiggerJobPRClosed
+			}
 		}
 		now := time.Now().UTC()
 		next := saved

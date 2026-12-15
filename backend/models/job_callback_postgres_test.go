@@ -1,6 +1,7 @@
 package models
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -89,4 +90,38 @@ func TestJobCallbackPostgresRejectsConcurrentStaleFailure(t *testing.T) {
 			require.NotNil(t, dependencySavedJob(t, db, child.ID).DependencyRetiredAt)
 		})
 	}
+}
+
+func TestJobCallbackPostgresRefusesStartAfterPRClose(t *testing.T) {
+	t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "false")
+	db := commandOriginPostgresDB(t, true)
+	running := dispatchPostgresJob(t, db, "running")
+	late := dispatchPostgresJob(t, db, "late")
+	var batch DiggerBatch
+	require.NoError(t, db.GormDB.First(&batch, "id = ?", *running.BatchID).Error)
+	orgID := setCommandOriginScope(t, db, batch.GithubInstallationId)
+	require.NoError(t, db.GormDB.Create(&Repo{Name: "callback", RepoFullName: batch.RepoFullName, OrganisationID: orgID}).Error)
+	start := time.Now().UTC()
+	report := func(job DiggerJob, status scheduler.DiggerJobStatus, attempt int64, at time.Duration) error {
+		next := dependencySavedJob(t, db, job.ID)
+		next.Status, next.StatusUpdatedAt = status, start.Add(at)
+		next.WorkflowRunID, next.WorkflowRunAttempt = int64(job.ID)+42, attempt
+		url := fmt.Sprintf("https://github.com/owner/repo/actions/runs/%d", next.WorkflowRunID)
+		next.WorkflowRunUrl = &url
+		_, err := db.AcceptDiggerJobCallback(&next, orgID)
+		return err
+	}
+	for _, job := range []DiggerJob{running, late} {
+		claimed, err := db.ClaimDiggerJobDispatch(&job)
+		require.NoError(t, err)
+		require.True(t, claimed)
+	}
+	require.NoError(t, report(running, scheduler.DiggerJobStarted, 1, 0))
+
+	closed := batch.CreatedAt.Add(time.Minute)
+	require.NoError(t, db.GormDB.Create(&PRLockCleanup{Key: "closed", InstallationID: batch.GithubInstallationId,
+		Repo: batch.RepoFullName, Number: batch.PrNumber, ClosedAt: &closed}).Error)
+	require.NoError(t, report(running, scheduler.DiggerJobSucceeded, 1, time.Second), "a run that started before the close finishes")
+	require.ErrorIs(t, report(running, scheduler.DiggerJobStarted, 2, 2*time.Second), ErrDiggerJobPRClosed, "a re-run can't start")
+	require.ErrorIs(t, report(late, scheduler.DiggerJobStarted, 1, time.Second), ErrDiggerJobPRClosed, "a dispatched job can't start late")
 }

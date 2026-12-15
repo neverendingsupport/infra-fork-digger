@@ -40,7 +40,7 @@ func TestOwnedPRUnlockPostgres(t *testing.T) {
 		"merged_close", "unmerged_close", "manual", "selected_project",
 		"live_work", "queued_child", "unreadable_work", "active_rerun",
 		"other_owner_replaces_lock", "unauthorized_manual", "shared_token",
-		"delayed_plan_recreated_branch", "delayed_check_action", "delayed_close_reopened", "opt_out", "comment_only", "merged_nondefault", "retired_child",
+		"delayed_plan_recreated_branch", "delayed_check_action", "delayed_close_reopened", "opt_out", "comment_only", "merged_nondefault", "retired_child", "closed_pr_child",
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newPRUnlockFixture(t)
@@ -111,11 +111,20 @@ func TestOwnedPRUnlockPostgres(t *testing.T) {
 				result, err := fixture.db.ReconcileFailedDependencies(batchID)
 				require.NoError(t, err)
 				require.Equal(t, []string{child.DiggerJobID}, result.RetiredJobs)
+			case "closed_pr_child":
+				// Recording the close retires a child that was still waiting.
+				t.Setenv("DIGGER_DEPENDENCY_RETIREMENT_QUALIFICATION_ENABLED", "1")
+				token, err := fixture.db.CreateDiggerJobToken(fixture.org.ID)
+				require.NoError(t, err)
+				_, err = fixture.db.CreateDiggerJob(uuid.MustParse(*fixture.job.BatchID), serializedJobSpecWithToken(t, token.Value),
+					"digger_workflow.yml", nil, nil, "lazy", "beta")
+				require.NoError(t, err)
+				fixture.pull.ClosedAt = &github.Timestamp{Time: time.Now().UTC().Add(time.Minute)}
 			}
 			fixture.deliver(t, event, command)
 			locks := fixture.lockIDs(t)
 			switch name {
-			case "merged_close", "unmerged_close", "manual", "comment_only", "merged_nondefault", "retired_child":
+			case "merged_close", "unmerged_close", "manual", "comment_only", "merged_nondefault", "retired_child", "closed_pr_child":
 				require.Equal(t, fixture.controls, locks)
 				require.True(t, slices.ContainsFunc(fixture.reports, func(s string) bool { return strings.Contains(s, "released 2 project lock") }))
 				fixture.deliver(t, event, command)

@@ -19,7 +19,7 @@ func newCommandOriginDB(t *testing.T) *Database {
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "command-origin.db")), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
-	require.NoError(t, gdb.AutoMigrate(&DiggerBatch{}, &DiggerJob{}, &BatchCommandOrigin{}, &Organisation{}, &GithubAppInstallationLink{}))
+	require.NoError(t, gdb.AutoMigrate(&DiggerBatch{}, &DiggerJob{}, &BatchCommandOrigin{}, &Organisation{}, &GithubAppInstallationLink{}, &PRLockCleanup{}))
 	sqlDB, err := gdb.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
