@@ -118,8 +118,12 @@ func (db *Database) ReadPRUnlock(ctx context.Context, scope PRUnlockScope) (*PRU
 	return snapshot, err
 }
 
+func (scope PRUnlockScope) valid() bool {
+	return scope.OrganisationID != 0 && scope.InstallationID > 0 && scope.Number > 0 && scope.Repo != ""
+}
+
 func readPRUnlock(db *gorm.DB, scope PRUnlockScope, lock bool) (*PRUnlockSnapshot, error) {
-	if scope.OrganisationID == 0 || scope.InstallationID <= 0 || scope.Number <= 0 || scope.Repo == "" {
+	if !scope.valid() {
 		return nil, ErrPRUnlockWorkUnverified
 	}
 	var linked []uint
@@ -264,6 +268,20 @@ func (db *Database) CommitPRUnlock(ctx context.Context, timeout time.Duration, s
 		return 0, err
 	}
 	return changed, nil
+}
+
+// DeletePRLocks deletes the PR's lock rows that scope selects.
+func (db *Database) DeletePRLocks(ctx context.Context, timeout time.Duration, scope PRUnlockScope) (int64, error) {
+	if !scope.valid() {
+		return 0, ErrPRUnlockWorkUnverified
+	}
+	var released int64
+	err := db.WithRepositoryPRLocks(ctx, scope.Repo, timeout, func(tx *Database) error {
+		result := scopedPRLocks(tx.GormDB, scope).Delete(&DiggerLock{})
+		released = result.RowsAffected
+		return result.Error
+	})
+	return released, err
 }
 
 func boundPRUnlockJobTokens(db *gorm.DB, orgID uint, jobIDs []uint) ([]prUnlockToken, error) {

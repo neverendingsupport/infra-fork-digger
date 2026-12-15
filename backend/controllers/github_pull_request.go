@@ -154,15 +154,12 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 			slog.Info("Ignoring stale PR close", "repo", repoFullName, "pr", prNumber)
 			return nil
 		}
-		if lifecycleOnly {
-			return releaseDeletedBranchClose(ctx, workDB, ghService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), true, &commentReporterManager)
-		}
-		deleted, err := prHeadBranchDeleted(ctx, ghService, live)
+		unlockOnly, err := closeIsUnlockOnly(ctx, ghService, live, payload.GetRepo().GetDefaultBranch())
 		if err != nil {
-			return reportPRUnlock(&commentReporterManager, 0, err)
-		}
-		if deleted {
-			return releaseDeletedBranchClose(ctx, workDB, ghService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), lifecycleOnly, &commentReporterManager)
+			slog.Warn("Could not read a closed PR's close commands; loading its branch config", "repo", repoFullName, "pr", prNumber, "error", err)
+		} else if unlockOnly {
+			count, err := finishOrRetryPRUnlock(ctx, workDB, ghService, scope, repoID, live, 0)
+			return reportPRClose(&commentReporterManager, count, err)
 		}
 	} else if live.GetState() != "open" {
 		slog.Info("Ignoring work for a closed PR", "repo", repoFullName, "pr", prNumber, "action", action)
@@ -172,12 +169,14 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 	diggerYmlStr, ghService, config, projectsGraph, _, configSha, changedFiles, err := getDiggerConfigForPR(gh, organisationId, prLabelsStr, installationId, repoFullName, repoOwner, repoName, cloneURL, prNumber, live)
 	if err != nil {
 		if action == "closed" {
-			// The head ref can disappear between the initial existence
-			// observation and config checkout.
+			// Without the branch, none of the close commands can run, so the
+			// close only releases the PR's locks.
 			originalService, _, serviceErr := utils.GetGithubService(gh, installationId, repoFullName, repoOwner, repoName)
 			if serviceErr == nil {
 				if deleted, branchErr := prHeadBranchDeleted(ctx, originalService, live); branchErr == nil && deleted {
-					return releaseDeletedBranchClose(ctx, workDB, originalService, scope, repoID, live, payload.GetRepo().GetDefaultBranch(), lifecycleOnly, &commentReporterManager)
+					slog.Warn("A closed PR's branch is gone, so its close commands can't run; releasing its locks", "repo", repoFullName, "pr", prNumber)
+					count, err := finishOrRetryPRUnlock(ctx, workDB, originalService, scope, repoID, live, 0)
+					return reportPRClose(&commentReporterManager, count, err)
 				}
 			}
 		}
@@ -434,15 +433,17 @@ func handleReadyPullRequestEvent(gh utils.GithubClientProvider, payload *github.
 
 	if *diggerCommand == scheduler.DiggerCommandUnlock {
 		if action == "closed" {
+			// Reached when the close commands needed this checkout to be read, or
+			// mix `digger unlock` with other commands.
 			count, err := finishOrRetryPRUnlock(ctx, workDB, ghService, scope, repoID, live, 0)
-			return reportPRUnlock(&commentReporterManager, count, err)
+			return reportPRClose(&commentReporterManager, count, err)
 		}
 		// Another push may change the head while the PR remains a draft.
 		current, err := readPRWorkState(ctx, ghService, repoFullName, repoID, prNumber)
 		if err != nil || current.GetState() != "open" || !current.GetDraft() {
 			return nil
 		}
-		count, err := releaseStoppedPRLocks(ctx, workDB, ghService, scope, repoID, current)
+		count, err := releaseOpenPRLocks(ctx, workDB, ghService, scope, repoID, current)
 		return reportPRUnlock(&commentReporterManager, count, err)
 	}
 
